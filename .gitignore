@@ -1,0 +1,16 @@
+# 本地数据（全部记录与图片），绝不上传
+data/
+*.json
+*.bak
+instance.lock
+
+# 编译产物与二进制
+*.exe
+*.dll
+*.pdb
+*.obj
+*.tmp
+
+# 验证截图与日志
+验证截图*/
+*.log

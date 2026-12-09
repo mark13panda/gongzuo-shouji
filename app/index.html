@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>工作手记</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="app" id="app">
+  <aside class="side">
+    <div class="brand">
+      <span class="logo">记</span>
+      <span class="brand-text"><b>工作手记</b><i>每天做了什么</i></span>
+    </div>
+    <nav class="nav" id="nav" aria-label="主导航"></nav>
+    <section class="mini" id="mini" aria-label="日历"></section>
+    <div class="side-foot">
+      <button type="button" class="ghost" id="theme-toggle">深色</button>
+      <button type="button" class="ghost" id="btn-sync" title="从旧版每日待办同步新增的内容">同步旧版</button>
+    </div>
+  </aside>
+  <main class="main">
+    <header class="topbar">
+      <h1 id="topbar-title">今天</h1>
+      <span class="spacer"></span>
+      <div class="search">
+        <span class="ico"><svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="7" cy="7" r="4.4"/><path d="M10.4 10.4L13.4 13.4"/></svg></span>
+        <input id="search-input" type="text" placeholder="搜索待办、问题、小结" autocomplete="off">
+        <span class="kbd">Ctrl F</span>
+      </div>
+    </header>
+    <div class="view" id="view"></div>
+  </main>
+  <aside class="detail" id="detail" hidden></aside>
+</div>
+<div class="toasts" id="toasts" aria-live="polite"></div>
+<div class="modal" id="modal" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>
