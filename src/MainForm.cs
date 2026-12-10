@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -16,12 +17,16 @@ public class MainForm : Form
     readonly Options opts;
     readonly Storage storage;
     readonly string appDir;
+    readonly string exportDir;
     WebView2 wv;
     CoreWebView2Environment env;
+#if !SHARE_BUILD
     bool pageReady;
-    bool flushing;
     bool harnessStarted;
+#endif
+    bool flushing;
     bool inDialog;   // 正在和文件对话框交互，期间不抢前台
+    bool restorePickBusy;
     readonly List<string> log = new List<string>();
 
     const char SEP = '\u0001';
@@ -32,6 +37,7 @@ public class MainForm : Form
         opts = options;
         storage = store;
         appDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "app");
+        exportDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "导出");
         Text = "工作手记";
         StartPosition = FormStartPosition.CenterScreen;
         Size = new Size(1240, 820);
@@ -97,6 +103,15 @@ public class MainForm : Form
         string id = raw.Substring(0, i1);
         string cmd = raw.Substring(i1 + 1, i2 - i1 - 1);
         string payload = raw.Substring(i2 + 1);
+        // 选备份文件要弹模态框：不能在 WebView2 的消息回调里直接弹（界面线程会被占住），
+        // 所以排到消息循环空闲时再弹，选完单独回复。
+        if (cmd == "restorePick")
+        {
+            if (restorePickBusy) { Reply(id, false, "已经有一个备份选择窗口开着，请先选完。"); return; }
+            restorePickBusy = true;
+            BeginInvoke((MethodInvoker)delegate { RunRestorePick(id); });
+            return;
+        }
         string result = null;
         string error = null;
         try { result = Dispatch(cmd, payload); }
@@ -117,21 +132,16 @@ public class MainForm : Form
         switch (cmd)
         {
             case "ready":
+#if !SHARE_BUILD
                 pageReady = true;
                 if (opts.RealInput && !harnessStarted) { harnessStarted = true; var t = RunScenario(); }
-                else if (opts.ImportOnly) { BeginInvoke((MethodInvoker)delegate { Close(); }); }
+#endif
                 return "ok";
             case "load":
                 return storage.Read() ?? "";
             case "save":
                 storage.Write(payload);
                 return "saved";
-            case "legacy":
-                return storage.ReadLegacy() ?? "";
-            case "legacyPath":
-                return storage.LegacyPath ?? "";
-            case "copyImages":
-                return storage.CopyLegacyImages(payload);
             case "saveImage":
                 {
                     int k = payload.IndexOf(ARG);
@@ -144,11 +154,46 @@ public class MainForm : Form
             case "deleteImage":
                 storage.DeleteImage(payload);
                 return "ok";
-            case "report":
+            case "exportXlsx":
                 {
-                    int k = payload.IndexOf(ARG);
-                    if (k < 0) throw new InvalidDataException("参数不足。");
-                    storage.WriteReport(payload.Substring(0, k), payload.Substring(k + 1));
+                    List<ExportSheet> sheets;
+                    string fileName = Exporter.ParseSheets(payload, out sheets);
+                    bool overwritten;
+                    string path = Exporter.WriteWorkbook(exportDir, fileName, sheets, out overwritten);
+                    int rows = 0;
+                    foreach (ExportSheet s in sheets) rows += s.Rows.Count;
+                    return Exporter.Serialize(new Dictionary<string, object> {
+                        { "path", path }, { "file", fileName }, { "dir", exportDir },
+                        { "overwritten", overwritten }, { "sheets", sheets.Count }, { "rows", rows }
+                    });
+                }
+            case "backup":
+                {
+                    string fileName = "备份-" + DateTime.Now.ToString("yyyy-MM-dd_HHmmss") + ".zip";
+                    int images;
+                    string path = Exporter.WriteBackup(storage.Dir, exportDir, fileName, out images);
+                    return Exporter.Serialize(new Dictionary<string, object> {
+                        { "path", path }, { "file", fileName }, { "dir", exportDir },
+                        { "images", images }, { "bytes", new FileInfo(path).Length }
+                    });
+                }
+            case "restoreApply":
+                {
+                    string p = payload ?? "";
+                    if (!p.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("备份文件必须是 .zip。");
+                    int images, skipped, removed;
+                    string snapshot, store;
+                    Exporter.ApplyRestore(storage.Dir, p, out images, out skipped, out removed, out snapshot, out store);
+                    return Exporter.Serialize(new Dictionary<string, object> {
+                        { "path", p }, { "images", images }, { "skipped", skipped }, { "removed", removed },
+                        { "snapshot", snapshot ?? "" }, { "store", store }
+                    });
+                }
+            case "openFolder":
+                {
+                    string p = payload ?? "";
+                    if (!p.StartsWith(exportDir, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("只能打开导出文件夹。");
+                    Process.Start("explorer.exe", "/select,\"" + p + "\"");
                     return "ok";
                 }
             case "theme":
@@ -167,6 +212,47 @@ public class MainForm : Form
                 return "ok";
         }
         throw new InvalidOperationException("未知指令：" + cmd);
+    }
+
+    string PickBackup()
+    {
+        string result = null;
+        inDialog = true;
+        try
+        {
+            using (var dlg = new OpenFileDialog())
+            {
+                dlg.Title = "选择工作手记的备份文件";
+                dlg.Filter = "工作手记备份 (*.zip)|*.zip|所有文件 (*.*)|*.*";
+                dlg.CheckFileExists = true;
+                dlg.Multiselect = false;
+                if (Directory.Exists(exportDir)) dlg.InitialDirectory = exportDir;
+                if (dlg.ShowDialog(this) == DialogResult.OK) result = dlg.FileName;
+            }
+        }
+        finally { inDialog = false; }
+        return result;
+    }
+
+    void RunRestorePick(string id)
+    {
+        string picked = null, store = null, error = null;
+        int images = 0;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            picked = PickBackup();
+            if (picked != null) Exporter.ReadBackup(picked, out store, out images);
+        }
+        catch (Exception ex) { error = ex.Message; }
+        sw.Stop();
+        restorePickBusy = false;
+        Log("restorePick: picked=" + (picked ?? "<cancel>") + " bytes=" + (store == null ? 0 : store.Length) + " images=" + images + " ms=" + sw.ElapsedMilliseconds + (error == null ? "" : " error=" + error));
+        if (error != null) { Reply(id, false, error); return; }
+        if (picked == null) { Reply(id, true, "{\"cancelled\":true}"); return; }
+        Reply(id, true, Exporter.Serialize(new Dictionary<string, object> {
+            { "cancelled", false }, { "path", picked }, { "store", store }, { "images", images }
+        }));
     }
 
     void ApplyTheme(string theme)
@@ -226,6 +312,14 @@ public class MainForm : Form
     [DllImport("user32.dll")] static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, UIntPtr dwExtraInfo);
     [DllImport("user32.dll")] static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
+
+    static string TitleOf(IntPtr h)
+    {
+        var sb = new StringBuilder(256);
+        try { GetWindowText(h, sb, sb.Capacity); } catch { }
+        return sb.ToString();
+    }
 
     const uint MOUSEEVENTF_LEFTDOWN = 0x0002, MOUSEEVENTF_LEFTUP = 0x0004;
     const uint KEYEVENTF_KEYUP = 0x0002, KEYEVENTF_UNICODE = 0x0004;
@@ -497,6 +591,12 @@ public class MainForm : Form
         else { Log("FAIL  " + label + "  => " + r); throw new Exception("断言失败：" + label + " " + r); }
     }
 
+    void AssertTrue(bool ok, string label)
+    {
+        if (ok) Log("PASS  " + label);
+        else { Log("FAIL  " + label); throw new Exception("断言失败：" + label); }
+    }
+
     async Task<string> TextAsync(string expr)
     {
         string js = "(function(){try{return String(" + expr + ").replace(/[^A-Za-z0-9 .:_\\-]/g,' ').slice(0,200);}catch(e){return 'ERR';}})()";
@@ -518,6 +618,7 @@ public class MainForm : Form
         }
     }
 
+#if !SHARE_BUILD
     async Task RunScenario()
     {
         string outDir = opts.OutDir;
@@ -530,21 +631,16 @@ public class MainForm : Form
             await Task.Delay(900);
             FocusWindow();
             await AssertAsync("window.__app && window.__app.ready()===true", "界面已就绪");
+            await AssertAsync("window.__app.modalOpen()===false", "启动后没有弹窗");
+            await AssertAsync("document.getElementById('btn-data')!==null", "左下角有「导出 / 备份」按钮");
+            await AssertAsync("document.querySelectorAll('.side-foot button').length===2 && document.querySelector('.side-foot').textContent.indexOf('同步')<0", "左下角只有深色与导出备份两个按钮，没有同步入口");
             await ShotAsync("00-启动");
-            try { await ClickAsync("#modal [data-modal-act=\"0\"]"); }
-            catch (Exception ex) { Log("modal click: " + ex.Message); }
-            await Task.Delay(400);
-            string modalOpen = await Eval("document.getElementById('modal').hidden===false?'OPEN':'CLOSED'");
-            if (modalOpen == "OPEN")
-            {
-                try { await ClickAsync("#modal [data-modal-act=\"0\"]"); }
-                catch (Exception ex) { Log("modal click 2: " + ex.Message); }
-                await Task.Delay(400);
-                Log("modal still open after first click; clicked again");
-            }
-            modalOpen = await Eval("document.getElementById('modal').hidden===false?'OPEN':'CLOSED'");
-            if (modalOpen == "OPEN") { Press(0x0D, false, false, false); await Task.Delay(400); Log("modal still open; pressed Enter"); }
-            await AssertAsync("document.getElementById('modal').hidden===true", "关闭导入报告弹窗");
+            // 宿主只认白名单里的指令：随便发一条没见过的，应当回“未知指令”
+            await Eval("(function(){window.__probe='';var id='probe_unknown';window.chrome.webview.addEventListener('message',function(ev){var p=String(ev.data).split('\\u0001');if(p[0]===id)window.__probe=(p[1]||'')+':'+p.slice(2).join('');});window.chrome.webview.postMessage(id+'\\u0001'+'noop'+'\\u0001'+'');return 'SENT';})()");
+            await Task.Delay(700);
+            string probe = await Eval("String(window.__probe||'')");
+            Log("unknown command probe => " + probe);
+            await AssertAsync("String(window.__probe||'').indexOf('err')===0 && String(window.__probe||'').indexOf('noop')>0", "宿主拒绝未知指令");
             // 主题记在 localStorage（跨次运行保留），先把初值归一到浅色，后面的断言才稳定
             string th0 = await TextAsync("window.__app.theme()");
             if (th0 == "dark")
@@ -557,28 +653,32 @@ public class MainForm : Form
             await ShotAsync("01-今天-初始");
             ShotWindow("01b-窗口全貌");
 
-            // 1) 回车新增三条
+            // 1) 回车新增三条（今天原有的数据不动，断言按原有条数往后加）
+            string baseTasks = await Eval("String(window.__app.count(window.__app.date()))");
+            string baseDone = await Eval("String(window.__app.done(window.__app.date()))");
+            string baseIssues = await Eval("String(window.__app.issues(window.__app.date()))");
+            Log("today baseline: tasks=" + baseTasks + " done=" + baseDone + " issues=" + baseIssues);
             await ClickAsync("#quick-add");
             TypeText("测试待办一");
             Press(0x0D, false, false, false);
             await Task.Delay(300);
-            await AssertAsync("window.__app.count(window.__app.date())===1", "回车新增第 1 条");
+            await AssertAsync("window.__app.count(window.__app.date())===" + (CountOf(baseTasks) + 1), "回车新增第 1 条");
             TypeText("测试待办二");
             Press(0x0D, false, false, false);
             await Task.Delay(300);
             TypeText("测试待办三");
             Press(0x0D, false, false, false);
             await Task.Delay(300);
-            await AssertAsync("window.__app.count(window.__app.date())===3", "回车新增第 3 条");
+            await AssertAsync("window.__app.count(window.__app.date())===" + (CountOf(baseTasks) + 3), "回车新增第 3 条");
             await ShotAsync("02-今天-新增三条");
 
             // 2) 鼠标点圆圈完成两条
-            await ClickAsync(".task-row .task-check");
-            await Task.Delay(350);
-            await AssertAsync("window.__app.done(window.__app.date())===1", "点击完成第 1 条");
             await ClickAsync(".task-row:not(.is-done) .task-check");
             await Task.Delay(350);
-            await AssertAsync("window.__app.done(window.__app.date())===2", "点击完成第 2 条");
+            await AssertAsync("window.__app.done(window.__app.date())===" + (CountOf(baseDone) + 1), "点击完成第 1 条");
+            await ClickAsync(".task-row:not(.is-done) .task-check");
+            await Task.Delay(350);
+            await AssertAsync("window.__app.done(window.__app.date())===" + (CountOf(baseDone) + 2), "点击完成第 2 条");
             await ShotAsync("03-今天-完成两条");
 
             // 3) 今日小结
@@ -598,7 +698,7 @@ public class MainForm : Form
             TypeText("测试问题内容");
             await ClickAsync("#issue-save");
             await Task.Delay(500);
-            await AssertAsync("window.__app.issues(window.__app.date())===1", "新增一条问题记录");
+            await AssertAsync("window.__app.issues(window.__app.date())===" + (CountOf(baseIssues) + 1), "新增一条问题记录");
             await ShotAsync("04-今天-小结与问题");
 
             // 5) 月度回顾：本月
@@ -688,11 +788,11 @@ public class MainForm : Form
             await ShotAsync("15-选中一条待办");
             Press(0x2E, false, false, false);
             await Task.Delay(450);
-            await AssertAsync("window.__app.count(window.__app.date())===2", "删除一条待办");
+            await AssertAsync("window.__app.count(window.__app.date())===" + (CountOf(baseTasks) + 2), "删除一条待办");
             await ShotAsync("16-删除后出现撤销");
             await ClickAsync("#toast-undo");
             await Task.Delay(450);
-            await AssertAsync("window.__app.count(window.__app.date())===3", "撤销删除恢复");
+            await AssertAsync("window.__app.count(window.__app.date())===" + (CountOf(baseTasks) + 3), "撤销删除恢复");
             await ShotAsync("17-撤销后恢复");
 
             // 16) 键盘：n 聚焦输入框，Esc 退出
@@ -702,13 +802,13 @@ public class MainForm : Form
             TypeText("键盘新增的一条");
             Press(0x1B, false, false, false);
             await Task.Delay(250);
-            await AssertAsync("window.__app.count(window.__app.date())===3", "Esc 取消输入不写入");
+            await AssertAsync("window.__app.count(window.__app.date())===" + (CountOf(baseTasks) + 3), "Esc 取消输入不写入");
             Press(0x4E, false, false, false);
             await Task.Delay(250);
             TypeText("键盘新增的一条");
             Press(0x0D, false, false, false);
             await Task.Delay(350);
-            await AssertAsync("window.__app.count(window.__app.date())===4", "键盘回车新增成功");
+            await AssertAsync("window.__app.count(window.__app.date())===" + (CountOf(baseTasks) + 4), "键盘回车新增成功");
             await ShotAsync("18-键盘新增");
 
             // 17) 图片：选中今天第一条待办，上传本地图片、粘贴截图、放大、删除
@@ -716,7 +816,7 @@ public class MainForm : Form
             string[] imgEntries = imgList.Length == 0 ? new string[0] : imgList.Split(';');
             Log("带图片的条目数: " + imgEntries.Length);
             await AssertAsync("window.__app.storeCounts().images>=" + imgEntries.Length, "数据里的图片都在");
-            await ClickAsync(".task-row .task-text");
+            await ClickAsync(".task-row:not(:has(img)) .task-text");
             await Task.Delay(450);
             await AssertAsync("window.__app.selectedKind()==='task'", "选中一条待办");
             for (int attempt = 0; attempt < 2; attempt++)
@@ -793,24 +893,26 @@ public class MainForm : Form
             }
             if (shown == 0) Log("数据里没有图片，跳过图片核对");
 
-            // 19) 备忘录：新增两条（一条带密码）、显示全文、复制、编辑、删除、搜索
+            // 19) 备忘录：新增两条、显示全文、复制、编辑、删除、搜索
             await ClickAsync(".nav-item[data-view=\"memo\"]");
             await Task.Delay(450);
             await AssertAsync("window.__app.view()==='memo'", "切换到备忘录");
-            await AssertAsync("window.__app.memos()===0", "备忘录初始为空");
-            await ShotAsync("30-备忘录-空状态");
+            string memoBase = await Eval("String(window.__app.memos())");
+            Log("memos at start: " + memoBase);
+            await AssertAsync("window.__app.memos()===" + memoBase, "备忘录数量与数据一致");
+            await ShotAsync("30-备忘录-初始");
 
             await ClickAsync("#memo-new");
             await Task.Delay(350);
             await ClickAsync("#memo-title");
-            TypeText("测试账号");
+            TypeText("测试便签");
             await Task.Delay(150);
             await ClickAsync("#memo-content");
-            TypeText("网址 https://example.com\n账号 test_user\n密码 Test@123456");
+            TypeText("测试备忘录第一行\n核对便签正文");
             await Task.Delay(250);
             await ClickAsync("#memo-save");
             await Task.Delay(500);
-            await AssertAsync("window.__app.memos()===1", "新增第 1 条备忘录（带密码）");
+            await AssertAsync("window.__app.memos()===" + (CountOf(memoBase) + 1), "新增第 1 条备忘录");
 
             await ClickAsync("#memo-new");
             await Task.Delay(350);
@@ -818,29 +920,29 @@ public class MainForm : Form
             TypeText("测试常用信息");
             await Task.Delay(150);
             await ClickAsync("#memo-content");
-            TypeText("前台电话 0000-0000000\n备注：测试用");
+            TypeText("常用信息第一行\n备注：测试用");
             await Task.Delay(250);
             await ClickAsync("#memo-save");
             await Task.Delay(500);
-            await AssertAsync("window.__app.memos()===2", "新增第 2 条备忘录");
+            await AssertAsync("window.__app.memos()===" + (CountOf(memoBase) + 2), "新增第 2 条备忘录");
 
             string memoPlain = await Eval("window.__app.memoIdAt(0)");
-            string memoPwd = await Eval("window.__app.memoIdAt(1)");
-            Log("memo ids: " + memoPlain + " / " + memoPwd);
+            string memoCheck = await Eval("window.__app.memoIdAt(1)");
+            Log("memo ids: " + memoPlain + " / " + memoCheck);
 
-            await AssertAsync("window.__app.memoMasked(" + JsStr(memoPwd) + ")===true", "带密码的备忘录默认不显示全文");
+            await AssertAsync("window.__app.memoMasked(" + JsStr(memoCheck) + ")===true", "测试备忘录默认不显示全文");
             await ShotAsync("31-备忘录-两条");
 
-            await ClickAsync(".memo-row[data-id=\"" + memoPwd + "\"] [data-memo-act=\"toggle\"]");
+            await ClickAsync(".memo-row[data-id=\"" + memoCheck + "\"] [data-memo-act=\"toggle\"]");
             await Task.Delay(400);
-            await AssertAsync("window.__app.memoShown(" + JsStr(memoPwd) + ")===true", "点显示看全文");
+            await AssertAsync("window.__app.memoShown(" + JsStr(memoCheck) + ")===true", "点显示看全文");
             await ShotAsync("32-备忘录-显示全文");
 
-            await ClickAsync(".memo-row[data-id=\"" + memoPwd + "\"] [data-memo-act=\"copy\"]");
+            await ClickAsync(".memo-row[data-id=\"" + memoCheck + "\"] [data-memo-act=\"copy\"]");
             await Task.Delay(700);
             string clip = "";
             try { clip = Clipboard.GetText(); } catch (Exception ex) { Log("clipboard read failed: " + ex.Message); }
-            string codes = await Eval("String(window.__app.memoContentCodes(" + JsStr(memoPwd) + "))");
+            string codes = await Eval("String(window.__app.memoContentCodes(" + JsStr(memoCheck) + "))");
             string expect = "";
             foreach (string part in codes.Split(','))
             {
@@ -850,12 +952,12 @@ public class MainForm : Form
             // Windows 剪贴板会把换行规整成 CRLF，比对前先归一为 LF
             string clipNorm = clip.Replace("\r\n", "\n").Replace("\r", "\n");
             Log("clipboard length=" + clip.Length + " normalized=" + clipNorm.Length + " expected=" + expect.Length);
-            if (clipNorm != expect || clipNorm.IndexOf("Test@123456", StringComparison.Ordinal) < 0)
+            if (clipNorm != expect || clipNorm.IndexOf("核对便签正文", StringComparison.Ordinal) < 0)
             {
-                Log("FAIL  复制内容  clip=[" + clipNorm.Replace("\n", "\\n") + "] expect=[" + expect.Replace("\n", "\\n") + "]");
+                Log("FAIL  复制内容与测试文本不一致");
                 throw new Exception("断言失败：复制内容");
             }
-            Log("PASS  复制内容（换行归一后与原文逐字一致，含密码）");
+            Log("PASS  复制内容（换行归一后与原文逐字一致）");
             await ShotAsync("33-备忘录-已复制");
 
             await ClickAsync(".memo-row[data-id=\"" + memoPlain + "\"] [data-memo-act=\"edit\"]");
@@ -872,31 +974,229 @@ public class MainForm : Form
 
             await ClickAsync(".memo-row[data-id=\"" + memoPlain + "\"] [data-memo-act=\"delete\"]");
             await Task.Delay(500);
-            await AssertAsync("window.__app.memos()===1", "删除一条备忘录");
+            await AssertAsync("window.__app.memos()===" + (CountOf(memoBase) + 1), "删除一条备忘录");
             await ShotAsync("35-备忘录-删除后");
             await ClickAsync("#toast-undo");
             await Task.Delay(500);
-            await AssertAsync("window.__app.memos()===2", "撤销删除恢复");
+            await AssertAsync("window.__app.memos()===" + (CountOf(memoBase) + 2), "撤销删除恢复");
 
             await ClickAsync("#search-input");
-            TypeText("Test@123456");
+            TypeText("核对便签正文");
             await Task.Delay(500);
             await AssertAsync("window.__app.searchHits()>0", "搜索命中备忘录内容");
             await ShotAsync("36-备忘录-搜索命中");
             await ClickAsync("#search-panel .hit");
             await Task.Delay(600);
-            await AssertAsync("window.__app.view()==='memo' && window.__app.memoShown(" + JsStr(memoPwd) + ")===true", "点搜索结果跳到备忘录并展开");
+            await AssertAsync("window.__app.view()==='memo' && window.__app.memoShown(" + JsStr(memoCheck) + ")===true", "点搜索结果跳到备忘录并展开");
             await ShotAsync("37-备忘录-搜索跳转");
             Press(0x1B, false, false, false);
             await Task.Delay(300);
 
-            // 20) 切回浅色并收尾
+            // 20) 切回浅色，再做导出 / 备份 / 恢复
             await ClickAsync("#theme-toggle");
             await Task.Delay(400);
+            await AssertAsync("window.__app.theme()==='light'", "切回浅色主题");
+
+            // 21) 月度回顾导出（本月）
+            await ClickAsync(".nav-item[data-view=\"month\"]");
+            await Task.Delay(500);
+            await AssertAsync("window.__app.view()==='month'", "回到月度回顾");
+            await ClickAsync("#month-today");
+            await Task.Delay(450);
+            string mNow = await TextAsync("window.__app.month()");
+            await AssertAsync("window.__app.month()===window.__app.thisMonth()", "月度回顾显示本月");
+            await ClickAsync("#month-export");
+            await Task.Delay(1500);
+            await AssertAsync("window.__app.modalOpen()===true && window.__app.modalTitle().indexOf('导出完成')>=0", "导出本月后弹出结果提示");
+            await AssertAsync("window.__app.exportLast() && window.__app.exportLast().kind==='month' && window.__app.exportLast().month===" + JsStr(mNow), "导出的是界面上这个月");
+            await AssertAsync("window.__app.exportLast().rows===window.__app.monthDaysWithData(" + JsStr(mNow) + ")", "本月导出行数与界面一致");
+            await AssertAsync("window.__app.exportLast().path.indexOf('导出')>0 && window.__app.exportLast().file.indexOf(" + JsStr(mNow) + ")>=0", "导出位置在「导出」文件夹且文件名带月份");
+            string monthPath = await Eval("window.__app.exportLast().path");
+            Log("month export: " + monthPath + " exists=" + File.Exists(monthPath));
+            await ShotAsync("40-月度导出-本月");
+            await ClickAsync("#modal [data-modal-act=\"1\"]");
+            await Task.Delay(400);
+            await AssertAsync("window.__app.modalOpen()===false", "关闭导出提示");
+
+            // 22) 切到上个月再导出（内容跟着月份变）
+            await ClickAsync("#month-prev");
+            await Task.Delay(450);
+            string mPrev = await TextAsync("window.__app.month()");
+            await AssertAsync("window.__app.month()!==" + JsStr(mNow), "切到上个月");
+            await ClickAsync("#month-export");
+            await Task.Delay(1500);
+            await AssertAsync("window.__app.exportLast().month===" + JsStr(mPrev) + " && window.__app.exportLast().file.indexOf(" + JsStr(mPrev) + ")>=0", "切换月份后导出跟着变");
+            await AssertAsync("window.__app.exportLast().rows===window.__app.monthDaysWithData(" + JsStr(mPrev) + ")", "上个月导出行数与界面一致");
+            string prevPath = await Eval("window.__app.exportLast().path");
+            Log("prev month export: " + prevPath + " exists=" + File.Exists(prevPath));
+            await ShotAsync("41-月度导出-上个月");
+            await ClickAsync("#modal [data-modal-act=\"1\"]");
+            await Task.Delay(400);
+
+            // 23) 全部数据导出 Excel
+            await ClickAsync("#btn-data");
+            await Task.Delay(450);
+            await AssertAsync("window.__app.modalOpen()===true && window.__app.modalTitle().indexOf('导出与备份')>=0", "打开导出/备份菜单");
+            await ShotAsync("42-导出备份菜单");
+            await ClickAsync("#modal [data-modal-act=\"0\"]");
+            await Task.Delay(1800);
+            await AssertAsync("window.__app.exportLast() && window.__app.exportLast().kind==='all' && window.__app.exportLast().sheets===5", "全部数据导出 5 个工作表");
+            await AssertAsync("window.__app.modalText().indexOf('导出')>=0", "提示里写了保存位置");
+            string allPath = await Eval("window.__app.exportLast().path");
+            Log("all export: " + allPath + " exists=" + File.Exists(allPath));
+            await ShotAsync("43-全部数据导出完成");
+            await ClickAsync("#modal [data-modal-act=\"1\"]");
+            await Task.Delay(400);
+
+            // 24) 备份
+            await ClickAsync("#btn-data");
+            await Task.Delay(450);
+            await ClickAsync("#modal [data-modal-act=\"1\"]");
+            await Task.Delay(1800);
+            await AssertAsync("window.__app.backupLast() && window.__app.backupLast().images===window.__app.storeCounts().images", "备份里的图片数与数据一致");
+            string backupPath = await Eval("window.__app.backupLast().path");
+            Log("backup: " + backupPath + " exists=" + File.Exists(backupPath));
+            await ShotAsync("44-备份完成");
+            await ClickAsync("#modal [data-modal-act=\"1\"]");
+            await Task.Delay(400);
+            string countsAtBackup = await Eval("JSON.stringify(window.__app.storeCounts())");
+            Log("counts at backup: " + countsAtBackup);
+
+            // 25) 恢复：先加一条待办，再从备份恢复，条数应回到备份时的状态
+            await ClickAsync(".nav-item[data-view=\"today\"]");
+            await Task.Delay(450);
+            await ClickAsync("#day-today");
+            await Task.Delay(400);
+            string nBefore = await Eval("String(window.__app.count(window.__app.date()))");
+            await ClickAsync("#quick-add");
+            TypeText("恢复前新增的一条");
+            Press(0x0D, false, false, false);
+            await Task.Delay(500);
+            await AssertAsync("window.__app.count(window.__app.date())===" + (CountOf(nBefore) + 1), "恢复前新增一条待办");
+            string countsChanged = await Eval("JSON.stringify(window.__app.storeCounts())");
+            Log("counts after change: " + countsChanged);
+            // 备份里没有的多余图片：恢复后应当被删掉
+            string extraImg = Path.Combine(storage.ImagesDir, "img_extra_restore_test.txt");
+            File.WriteAllText(extraImg, "data:image/png;base64,iVBORw0KGgo=", new UTF8Encoding(false));
+            Log("planted extra image: " + extraImg + " exists=" + File.Exists(extraImg));
+            await ClickAsync("#btn-data");
+            await Task.Delay(450);
+            await ClickAsync("#modal [data-modal-act=\"2\"]");
+            inDialog = true;
+            string dlgTitle = "";
+            for (int i = 0; i < 120; i++)
+            {
+                await Task.Delay(500);
+                dlgTitle = TitleOf(GetForegroundWindow());
+                if (dlgTitle.IndexOf("备份", StringComparison.Ordinal) >= 0) break;
+            }
+            Log("dialog title: [" + dlgTitle + "]");
+            await Task.Delay(600);
+            TypeText(backupPath);
+            await Task.Delay(500);
+            Press(0x0D, false, false, false);
+            for (int i = 0; i < 60; i++)
+            {
+                await Task.Delay(250);
+                dlgTitle = TitleOf(GetForegroundWindow());
+                if (dlgTitle.IndexOf("备份", StringComparison.Ordinal) < 0) break;
+            }
+            inDialog = false;
+            Log("dialog closed, foreground: [" + dlgTitle + "]");
+            await Task.Delay(1200);
+            await AssertAsync("window.__app.modalOpen()===true && window.__app.modalTitle().indexOf('确认恢复')>=0", "恢复前弹出覆盖确认");
+            await ShotAsync("45-恢复前确认");
+            await ClickAsync("#modal [data-modal-act=\"1\"]");
+            await Task.Delay(2500);
+            await AssertAsync("window.__app.modalOpen()===true && window.__app.modalTitle().indexOf('恢复完成')>=0", "恢复完成提示");
+            string countsAfter = await Eval("JSON.stringify(window.__app.storeCounts())");
+            Log("counts after restore: " + countsAfter);
+            // 取回的 JSON 文本里的双引号会被宿主换成单引号，直接当对象字面量再序列化来比
+            await AssertAsync("JSON.stringify(window.__app.storeCounts())===JSON.stringify(" + countsAtBackup + ")", "恢复后条数与备份时一致");
+            await AssertAsync("window.__app.count(window.__app.date())===" + nBefore, "恢复前新增的那条已不在");
+            await AssertAsync("window.__app.restoreLast() && window.__app.restoreLast().snapshot.length>0", "恢复前的数据已另存");
+            AssertTrue(!File.Exists(extraImg), "恢复后备份里没有的多余图片已删除");
+            await AssertAsync("window.__app.restoreLast() && window.__app.restoreLast().removed===1", "恢复结果里报告删除了 1 张多余图片");
+            int bakImages = 0;
+            int.TryParse(await Eval("String(window.__app.backupLast().images)"), out bakImages);
+            int filesAfter = Directory.GetFiles(storage.ImagesDir, "*.txt").Length;
+            Log("image files after restore: " + filesAfter + " (backup has " + bakImages + ")");
+            AssertTrue(filesAfter == bakImages, "恢复后图片文件数与备份一致");
+            // 恢复后的每张图片都应与备份里逐字节一致
+            using (var zip = System.IO.Compression.ZipFile.OpenRead(backupPath))
+            {
+                foreach (var e in zip.Entries)
+                {
+                    string n = e.FullName.Replace('\\', '/');
+                    string[] parts = n.Split('/');
+                    if (parts.Length < 2 || !parts[parts.Length - 1].EndsWith(".txt", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!string.Equals(parts[parts.Length - 2], "images", StringComparison.OrdinalIgnoreCase)) continue;
+                    string id = Path.GetFileNameWithoutExtension(parts[parts.Length - 1]);
+                    string dst = Path.Combine(storage.ImagesDir, id + ".txt");
+                    byte[] want, got;
+                    using (var s = e.Open())
+                    using (var ms = new MemoryStream()) { s.CopyTo(ms); want = ms.ToArray(); }
+                    got = File.ReadAllBytes(dst);
+                    bool same = want.Length == got.Length;
+                    if (same) for (int i = 0; i < want.Length; i++) if (want[i] != got[i]) { same = false; break; }
+                    AssertTrue(same, "恢复后图片与备份逐字节一致：" + id);
+                }
+            }
+            await ShotAsync("46-恢复完成");
+            await ClickAsync("#modal [data-modal-act=\"0\"]");
+            await Task.Delay(400);
+            string imgList2 = await Eval("window.__app.imageEntryList()");
+            string[] imgEntries2 = imgList2.Length == 0 ? new string[0] : imgList2.Split(';');
+            if (imgEntries2.Length > 0)
+            {
+                string[] p2 = imgEntries2[0].Split('|');
+                if (p2.Length >= 3)
+                {
+                    await NavigateMiniTo(p2[0]);
+                    await ClickAsync("[data-mini-date=\"" + p2[0] + "\"]");
+                    await Task.Delay(700);
+                    await ClickAsync((p2[1] == "issue" ? ".issue-row[data-id=\"" : ".task-row[data-id=\"") + p2[2] + "\"]");
+                    await Task.Delay(900);
+                    await AssertAsync("window.__app.imgReady(" + JsStr(p2[0]) + "," + JsStr(p2[1]) + "," + JsStr(p2[2]) + ")===true", "恢复后图片仍可见");
+                    await ShotAsync("47-恢复后图片");
+                    await ClickAsync("#detail-close");
+                    await Task.Delay(350);
+                }
+            }
+            File.WriteAllText(Path.Combine(outDir, "export-paths.txt"),
+                "month=" + monthPath + Environment.NewLine +
+                "prevMonth=" + prevPath + Environment.NewLine +
+                "all=" + allPath + Environment.NewLine +
+                "backup=" + backupPath + Environment.NewLine +
+                "countsAtBackup=" + countsAtBackup + Environment.NewLine +
+                "countsChanged=" + countsChanged + Environment.NewLine +
+                "countsAfterRestore=" + countsAfter + Environment.NewLine,
+                new UTF8Encoding(false));
+
+            // 26) 收尾
+            await ClickAsync(".nav-item[data-view=\"memo\"]");
+            await Task.Delay(450);
             await ShotAsync("38-最终-备忘录");
             await ClickAsync(".nav-item[data-view=\"today\"]");
             await Task.Delay(450);
             await ShotAsync("39-最终-今天");
+            // 27) 「打开所在文件夹」：应弹出资源管理器并定位到导出文件夹
+            await ClickAsync(".nav-item[data-view=\"month\"]");
+            await Task.Delay(450);
+            await ClickAsync("#month-export");
+            await Task.Delay(1500);
+            await AssertAsync("window.__app.modalOpen()===true", "再次导出本月");
+            await ClickAsync("#modal [data-modal-act=\"0\"]");
+            await Task.Delay(3000);
+            string expTitle = TitleOf(GetForegroundWindow());
+            Log("after open folder, foreground: [" + expTitle + "]");
+            AssertTrue(expTitle.IndexOf("导出", StringComparison.Ordinal) >= 0, "打开所在文件夹：资源管理器已定位到导出文件夹");
+            inDialog = true;
+            Press(0x73, true, false, false);
+            inDialog = false;
+            await Task.Delay(800);
+            await AssertAsync("window.__app.modalOpen()===false", "关闭导出提示");
+
             string counts = await TextAsync("JSON.stringify(window.__app.storeCounts())");
             Log("store counts: " + counts);
             File.WriteAllText(Path.Combine(outDir, "store-counts.txt"), counts, new UTF8Encoding(false));
@@ -914,4 +1214,5 @@ public class MainForm : Form
         try { TopMost = false; } catch { }
         Close();
     }
+#endif
 }

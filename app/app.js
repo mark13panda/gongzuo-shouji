@@ -716,7 +716,8 @@ function mountMonth() {
     '<div class="month-head"><button type="button" class="icon-btn" id="month-prev" title="上个月（[）">' + ICON.left + '</button>' +
     '<h1 id="month-label"></h1>' +
     '<button type="button" class="icon-btn" id="month-next" title="下个月（]）">' + ICON.right + '</button>' +
-    '<button type="button" class="ghost" id="month-today">回到本月</button></div>' +
+    '<button type="button" class="ghost" id="month-today">回到本月</button>' +
+    '<button type="button" class="ghost" id="month-export">导出本月 Excel</button></div>' +
     '<div class="stats" id="month-stats"></div>' +
     '<div class="month-grid"><div class="cal" id="cal"></div><div class="day-panel" id="day-panel"></div></div>' +
     '</div>';
@@ -1034,112 +1035,203 @@ function setMonth(mk) {
   renderMini();
 }
 
-/* ===================== 旧版数据导入 / 合并 ===================== */
-function legacyToStore(old) {
-  var s = emptyStore();
-  Object.keys(old.days || {}).forEach(function (k) {
-    var d = old.days[k] || {};
-    var tasks = (d.tasks || []).map(function (t) {
-      var o = { id: String(t.id), text: String(t.text || ''), done: !!t.done, createdAt: t.createdAt || nowIso() };
-      if (t.doneAt) o.doneAt = t.doneAt;
-      if (t.carried) o.carried = t.carried;
-      if (t.from) o.from = t.from;
-      return o;
-    });
-    var issues = (d.issues || []).map(function (i) {
-      var o = { id: String(i.id), project: i.project || '', owner: i.owner || '', content: i.content || '', createdAt: i.createdAt || nowIso(), images: [] };
-      (i.images || []).forEach(function (im) {
-        o.images.push({ id: String(im.id), name: im.name || '', type: im.type || '', size: im.size || 0, createdAt: im.createdAt || nowIso() });
-      });
-      return o;
-    });
-    s.days[k] = { note: d.note ? String(d.note) : '', tasks: tasks, issues: issues };
-  });
-  return s;
+/* ===================== 导出 / 备份 / 恢复 ===================== */
+var lastExport = null, lastBackup = null, lastRestore = null;
+
+function fmtFull(iso) {
+  if (!iso) return '';
+  var d = new Date(iso);
+  if (isNaN(d.getTime())) return '';
+  return keyOf(d) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
 }
-function mergeLegacy(target, old) {
-  var added = { days: 0, tasks: 0, issues: 0, images: 0, notes: 0, updated: 0 };
-  Object.keys(old.days || {}).forEach(function (k) {
-    var od = old.days[k] || {};
-    var had = !!target.days[k];
-    var td = dayOf(k, true);
-    if (!had) added.days++;
-    (od.tasks || []).forEach(function (t) {
-      var mine = findTask(k, String(t.id));
-      if (!mine) {
-        var o = { id: String(t.id), text: String(t.text || ''), done: !!t.done, createdAt: t.createdAt || nowIso() };
-        if (t.doneAt) o.doneAt = t.doneAt;
-        if (t.carried) o.carried = t.carried;
-        if (t.from) o.from = t.from;
-        td.tasks.push(o); added.tasks++;
-      } else if (t.done && !mine.done) {
-        mine.done = true; if (t.doneAt) mine.doneAt = t.doneAt; if (mine.carried) delete mine.carried; added.updated++;
+function stamp() {
+  var d = new Date();
+  return keyOf(d) + '_' + pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds());
+}
+function taskStatus(t) { return t.done ? '已完成' : (t.carried ? '已顺延' : '未完成'); }
+function taskLines(list) {
+  return list.map(function (t) {
+    var s = '【' + taskStatus(t) + '】' + t.text;
+    if (!t.done && t.carried) s += '（顺延到 ' + t.carried + '）';
+    return s;
+  }).join('\n');
+}
+function issueLines(list) {
+  return list.map(function (i) {
+    return (i.project || '（未填项目）') + (i.owner ? '｜' + i.owner : '') + '：' + (i.content || '');
+  }).join('\n');
+}
+function imageCountOf(list) {
+  var n = 0;
+  (list || []).forEach(function (e) { n += (e.images || []).length; });
+  return n;
+}
+function dayHasData(k) {
+  var d = dayOf(k), c = countsOf(k);
+  return !!(c.all || c.issues || (d.note || '').length || imageCountOf(d.tasks) + imageCountOf(d.issues));
+}
+function dayTaskOrder(d) {
+  return (d.tasks || []).slice().sort(function (a, b) { return (a.done ? 1 : 0) - (b.done ? 1 : 0); });
+}
+function buildMonthSheet(mk) {
+  var rows = [];
+  dayKeys().forEach(function (k) {
+    if (k.slice(0, 7) !== mk || !dayHasData(k)) return;
+    var d = dayOf(k), c = countsOf(k);
+    rows.push([
+      k, weekday(k), taskLines(dayTaskOrder(d)),
+      c.total, c.done, c.total - c.done, c.carried,
+      c.total ? c.done / c.total : '',
+      issueLines(d.issues), d.note || ''
+    ]);
+  });
+  return {
+    name: '月度回顾',
+    cols: [
+      { t: '日期', w: 12, k: 'c' }, { t: '星期', w: 7, k: 'c' }, { t: '待办事项', w: 46, k: 't' },
+      { t: '待办数', w: 10, k: 'n' }, { t: '已完成', w: 10, k: 'n' }, { t: '未完成', w: 10, k: 'n' },
+      { t: '已顺延', w: 10, k: 'n' }, { t: '完成率', w: 11, k: 'p' }, { t: '问题', w: 30, k: 't' }, { t: '小结', w: 40, k: 't' }
+    ],
+    rows: rows
+  };
+}
+function buildAllSheets() {
+  var dayRows = [], taskRows = [], doneRows = [], issueRows = [], memoRows = [];
+  dayKeys().forEach(function (k) {
+    var d = dayOf(k), c = countsOf(k);
+    if (dayHasData(k)) dayRows.push([k, weekday(k), c.total, c.done, c.total - c.done, c.carried, c.issues, imageCountOf(d.tasks) + imageCountOf(d.issues), d.note || '']);
+    (d.tasks || []).forEach(function (t) {
+      taskRows.push([k, weekday(k), t.text, taskStatus(t), t.carried || '', t.from || '', fmtFull(t.createdAt), (t.images || []).length]);
+      if (t.done) {
+        var dk = t.doneAt ? localKey(t.doneAt) : k;
+        var tm = t.doneAt ? fmtTime(t.doneAt) : '';
+        doneRows.push([dk, weekday(dk), tm, t.text, k, t.from || '', (t.images || []).length, dk + ' ' + (tm || '00:00')]);
       }
     });
-    (od.issues || []).forEach(function (i) {
-      var mine = findIssue(k, String(i.id));
-      if (!mine) {
-        var o = { id: String(i.id), project: i.project || '', owner: i.owner || '', content: i.content || '', createdAt: i.createdAt || nowIso(), images: [] };
-        (i.images || []).forEach(function (im) { o.images.push({ id: String(im.id), name: im.name || '', type: im.type || '', size: im.size || 0, createdAt: im.createdAt || nowIso() }); added.images++; });
-        td.issues.push(o); added.issues++;
-      } else {
-        (i.images || []).forEach(function (im) {
-          if (!mine.images.some(function (x) { return x.id === String(im.id); })) {
-            mine.images.push({ id: String(im.id), name: im.name || '', type: im.type || '', size: im.size || 0, createdAt: im.createdAt || nowIso() });
-            added.images++;
-          }
-        });
-      }
-    });
-    if (!td.note && od.note) { td.note = String(od.note); added.notes++; }
-  });
-  return added;
-}
-function imageIdsOf(s) {
-  var ids = [];
-  Object.keys(s.days || {}).forEach(function (k) {
-    (s.days[k].issues || []).forEach(function (i) {
-      (i.images || []).forEach(function (im) { if (im && im.id) ids.push(String(im.id)); });
-    });
-    (s.days[k].tasks || []).forEach(function (t) {
-      (t.images || []).forEach(function (im) { if (im && im.id) ids.push(String(im.id)); });
+    (d.issues || []).forEach(function (i) {
+      issueRows.push([k, weekday(k), i.project || '', i.owner || '', i.content || '', fmtFull(i.createdAt), (i.images || []).length]);
     });
   });
-  return ids;
+  doneRows.sort(function (a, b) { return a[7] < b[7] ? 1 : (a[7] > b[7] ? -1 : 0); });
+  doneRows = doneRows.map(function (r) { return r.slice(0, 7); });
+  memos().forEach(function (m) {
+    memoRows.push([m.title || '未命名备忘录', m.content || '', fmtFull(m.createdAt), fmtFull(m.updatedAt || m.createdAt)]);
+  });
+  return [
+    { name: '每天记录', cols: [{ t: '日期', w: 12, k: 'c' }, { t: '星期', w: 7, k: 'c' }, { t: '待办数', w: 10, k: 'n' }, { t: '已完成', w: 10, k: 'n' }, { t: '未完成', w: 10, k: 'n' }, { t: '已顺延', w: 10, k: 'n' }, { t: '问题数', w: 10, k: 'n' }, { t: '图片数', w: 10, k: 'n' }, { t: '小结', w: 50, k: 't' }], rows: dayRows },
+    { name: '待办', cols: [{ t: '日期', w: 12, k: 'c' }, { t: '星期', w: 7, k: 'c' }, { t: '待办内容', w: 46, k: 't' }, { t: '状态', w: 10, k: 'c' }, { t: '顺延到', w: 12, k: 'c' }, { t: '来自', w: 12, k: 'c' }, { t: '记录时间', w: 16, k: 'c' }, { t: '图片数', w: 10, k: 'n' }], rows: taskRows },
+    { name: '已完成', cols: [{ t: '完成日期', w: 12, k: 'c' }, { t: '星期', w: 7, k: 'c' }, { t: '完成时间', w: 10, k: 'c' }, { t: '内容', w: 50, k: 't' }, { t: '记录日期', w: 12, k: 'c' }, { t: '来自', w: 12, k: 'c' }, { t: '图片数', w: 10, k: 'n' }], rows: doneRows },
+    { name: '问题', cols: [{ t: '日期', w: 12, k: 'c' }, { t: '星期', w: 7, k: 'c' }, { t: '涉及项目', w: 22, k: 't' }, { t: '责任人', w: 12, k: 'c' }, { t: '问题内容', w: 50, k: 't' }, { t: '记录时间', w: 16, k: 'c' }, { t: '图片数', w: 10, k: 'n' }], rows: issueRows },
+    { name: '备忘录', cols: [{ t: '标题', w: 26, k: 't' }, { t: '内容', w: 60, k: 't' }, { t: '创建时间', w: 16, k: 'c' }, { t: '更新时间', w: 16, k: 'c' }], rows: memoRows }
+  ];
 }
-function reportText(title, before, after, old, extra) {
-  return title + '\n生成时间：' + new Date().toLocaleString('zh-CN') + '\n\n' +
-    '旧版（只读）      天数 ' + old.days + ' / 待办 ' + old.tasks + ' / 已完成 ' + old.done + ' / 问题 ' + old.issues + ' / 图片 ' + old.images + '\n' +
-    '新版导入前        天数 ' + before.days + ' / 待办 ' + before.tasks + ' / 已完成 ' + before.done + ' / 问题 ' + before.issues + ' / 图片 ' + before.images + '\n' +
-    '新版导入后        天数 ' + after.days + ' / 待办 ' + after.tasks + ' / 已完成 ' + after.done + ' / 问题 ' + after.issues + ' / 图片 ' + after.images + '\n\n' +
-    (extra || '');
+function openFolder(path) { send('openFolder', path).catch(function () { }); }
+function exportFile(kind) {
+  var payload = kind === 'month'
+    ? { fileName: '月度回顾-' + ui.month + '.xlsx', sheets: [buildMonthSheet(ui.month)] }
+    : { fileName: '全部数据-' + stamp() + '.xlsx', sheets: buildAllSheets() };
+  return saveNow().then(function () { return send('exportXlsx', JSON.stringify(payload)); })
+    .then(function (res) {
+      var r = JSON.parse(res);
+      lastExport = { kind: kind, month: ui.month, path: r.path, file: r.file, rows: r.rows, sheets: r.sheets, overwritten: !!r.overwritten };
+      showModal('导出完成',
+        '文件已保存到：\n' + r.path + '\n\n' +
+        '工作表：' + r.sheets + ' 个' + (kind === 'all' ? '（每天记录、待办、已完成、问题、备忘录）' : '（' + (+ui.month.slice(5, 7)) + ' 月月度回顾）') + '\n' +
+        '数据行：' + r.rows + ' 行（不含表头）\n' +
+        (r.overwritten ? '同名文件已更新。\n' : '') +
+        '生成时间：' + new Date().toLocaleString('zh-CN'),
+        [{ label: '打开所在文件夹', run: function () { openFolder(r.path); } }, { label: '知道了', primary: true }]);
+    })
+    .catch(function (e) { showModal('导出失败', String(e && e.message || e), [{ label: '知道了' }]); });
 }
-function syncLegacy(initial) {
-  return send('legacy').then(function (text) {
-    if (!text) { if (!initial) toast('没有找到旧版数据文件'); return false; }
-    var old = JSON.parse(text);
-    var oldCounts = countsOfStore(old);
-    var before = countsOfStore(store);
-    var added = initial ? null : mergeLegacy(store, old);
-    if (initial) { store = legacyToStore(old); store.__saved = false; }
-    var ids = imageIdsOf(store);
-    return send('copyImages', ids.join(',')).then(function (copyRes) {
-      return saveNow().then(function () {
-        var after = countsOfStore(store);
-        var ok = initial ? (after.tasks === oldCounts.tasks && after.done === oldCounts.done && after.issues === oldCounts.issues && after.images === oldCounts.images && after.days === oldCounts.days)
-          : (after.tasks >= before.tasks && after.issues >= before.issues);
-        var extra = (initial ? '首次导入：逐条复制，未做任何删改。' :
-          '本次新增：待办 ' + added.tasks + ' 条、问题 ' + added.issues + ' 条、图片 ' + added.images + ' 张、补全完成状态 ' + added.updated + ' 条、小结 ' + added.notes + ' 天。') +
-          '\n图片文件：' + copyRes + '\n校验结论：' + (ok ? '通过（条数一致或只增不减）' : '需要人工核对');
-        var text = reportText(initial ? '工作手记 · 旧版数据首次导入' : '工作手记 · 旧版数据同步', before, after, oldCounts, extra);
-        return send('report', '导入报告.txt' + ARG + text).then(function () {
-          showModal(initial ? '已从旧版导入数据' : '已同步旧版数据', text);
-          renderAll();
-          return true;
-        });
-      });
-    });
-  }).catch(function (e) { toast('同步失败：' + e.message); return false; });
+function exportMonth() { return exportFile('month'); }
+function runBackup() {
+  return saveNow().then(function () { return send('backup', ''); })
+    .then(function (res) {
+      var r = JSON.parse(res);
+      lastBackup = { path: r.path, file: r.file, images: r.images, bytes: r.bytes };
+      showModal('备份完成',
+        '备份文件已保存到：\n' + r.path + '\n\n' +
+        '内容：全部数据（store.json）和 ' + r.images + ' 张图片。\n' +
+        '怎么恢复：打开程序 → 左下角「导出 / 备份」→「从备份恢复…」→ 选中这个文件。',
+        [{ label: '打开所在文件夹', run: function () { openFolder(r.path); } }, { label: '知道了', primary: true }]);
+    })
+    .catch(function (e) { showModal('备份失败', String(e && e.message || e), [{ label: '知道了' }]); });
+}
+function padWide(s, n) {
+  s = String(s);
+  var w = 0, i;
+  for (i = 0; i < s.length; i++) w += s.charCodeAt(i) > 255 ? 2 : 1;
+  var sp = '';
+  while (w < n) { sp += ' '; w++; }
+  return s + sp;
+}
+function countsTable(cur, bak) {
+  var items = [['有记录的天数', 'days'], ['待办事项', 'tasks'], ['已完成', 'done'], ['问题记录', 'issues'], ['图片', 'images'], ['小结', 'notes'], ['备忘录', 'memos']];
+  var out = [padWide('', 16) + padWide('当前数据', 12) + '备份数据'];
+  items.forEach(function (it) { out.push(padWide(it[0], 16) + padWide(String(cur[it[1]]), 12) + String(bak[it[1]])); });
+  return out.join('\n');
+}
+function runRestore() {
+  return saveNow().then(function () { return send('restorePick', ''); })
+    .then(function (res) {
+      var r = JSON.parse(res);
+      if (r.cancelled) return;
+      var incoming;
+      try { incoming = JSON.parse(r.store); } catch (e) { throw new Error('这个备份文件里的数据无法识别。'); }
+      if (!incoming || typeof incoming !== 'object' || !incoming.days || typeof incoming.days !== 'object')
+        throw new Error('这个文件不是工作手记的数据备份。');
+      var cur = countsOfStore(store), bak = countsOfStore(incoming);
+      showModal('确认恢复',
+        '即将用备份文件覆盖当前数据，当前数据会被替换。\n\n' +
+        '备份文件：' + r.path + '\n\n' + countsTable(cur, bak) + '\n\n' +
+        '为保险起见，程序会先把当前数据另存一份到 data\\backups\\，之后还能找回。\n' +
+        '恢复后数据与备份完全一致：备份里没有的多余图片也会被删除。',
+        [{ label: '取消' }, { label: '确认覆盖恢复', run: function () { applyRestore(r.path); } }]);
+    })
+    .catch(function (e) { showModal('无法恢复', String(e && e.message || e), [{ label: '知道了' }]); });
+}
+function applyRestore(path) {
+  return send('restoreApply', path).then(function (res) {
+    var r = JSON.parse(res);
+    var next;
+    try { next = normalizeStore(JSON.parse(r.store)); } catch (e) { throw new Error('备份里的数据无法读取。'); }
+    store = next; store.__saved = true;
+    imgCache = {}; ui.selected = null; ui.selectedDay = ''; ui.memoOpen = ''; ui.memoEdit = '';
+    dirty = false;
+    remount();
+    var c = countsOfStore(store);
+    lastRestore = { path: path, images: r.images, removed: r.removed || 0, snapshot: r.snapshot, counts: c };
+    showModal('恢复完成',
+      '已从备份恢复：\n' + path + '\n\n' +
+      '写入图片：' + r.images + ' 张\n' +
+      (r.removed ? '删除备份里没有的多余图片：' + r.removed + ' 张\n' : '') +
+      (r.snapshot ? '恢复前的数据已另存到：\n' + r.snapshot + '\n' : '') +
+      '\n现在的数据：' + c.days + ' 天 / 待办 ' + c.tasks + ' / 已完成 ' + c.done + ' / 问题 ' + c.issues + ' / 图片 ' + c.images + ' / 备忘录 ' + c.memos,
+      [{ label: '知道了', primary: true }]);
+  }).catch(function (e) { showModal('恢复失败', String(e && e.message || e), [{ label: '知道了' }]); });
+}
+function remount() {
+  var v = ui.view;
+  mounted = '';
+  if (v === 'month') mountMonth();
+  else if (v === 'timeline') mountTimeline();
+  else if (v === 'open') mountOpen();
+  else if (v === 'memo') mountMemo();
+  else { ui.view = 'today'; mountToday(); }
+  renderAll();
+}
+function showDataMenu() {
+  showModal('导出与备份',
+    '导出位置：程序所在文件夹下的「导出」文件夹。\n\n' +
+    '· 导出全部数据（Excel）：按类别分成 5 个工作表——每天记录、待办、已完成、问题、备忘录。\n' +
+    '· 备份全部数据（.zip）：包含全部数据和图片，用于换电脑或以后恢复。\n' +
+    '· 从备份恢复：选中备份文件，确认后覆盖当前数据；恢复后数据与备份完全一致。\n\n' +
+    '提示：Excel 里的备忘录内容是明文，发给别人前请先检查。',
+    [{ label: '导出全部数据（Excel）', run: function () { exportFile('all'); } },
+     { label: '备份全部数据（.zip）', run: function () { runBackup(); } },
+     { label: '从备份恢复…', run: function () { runRestore(); } },
+     { label: '关闭' }]);
 }
 
 /* ===================== 事件 ===================== */
@@ -1153,7 +1245,7 @@ function bind() {
     if (t.closest('#mini-prev')) { setMonth(addMonths(ui.month, -1)); return; }
     if (t.closest('#mini-next')) { setMonth(addMonths(ui.month, 1)); return; }
     if (t.closest('#theme-toggle')) { setTheme(ui.theme === 'dark' ? 'light' : 'dark'); return; }
-    if (t.closest('#btn-sync')) { syncLegacy(false); return; }
+    if (t.closest('#btn-data')) { showDataMenu(); return; }
     if (t.closest('#day-prev')) { setDate(addDays(ui.date, -1)); return; }
     if (t.closest('#day-next')) { setDate(addDays(ui.date, 1)); return; }
     if (t.closest('#day-today')) { setDate(todayKey()); return; }
@@ -1163,6 +1255,7 @@ function bind() {
     if (t.closest('#month-prev')) { setMonth(addMonths(ui.month, -1)); return; }
     if (t.closest('#month-next')) { setMonth(addMonths(ui.month, 1)); return; }
     if (t.closest('#month-today')) { setMonth(monthOf(todayKey())); return; }
+    if (t.closest('#month-export')) { exportMonth(); return; }
     var cell = t.closest('.cal-cell');
     if (cell) { ui.selectedDay = cell.dataset.date; updateMonth(); return; }
     if (t.closest('#day-open')) { setDate(ui.selectedDay); return; }
@@ -1440,7 +1533,7 @@ function boot() {
   send('load').then(function (text) {
     if (text && text.length > 2) { store = normalizeStore(JSON.parse(text)); store.__saved = true; return null; }
     store = emptyStore();
-    return syncLegacy(true).then(function (ok) { if (!ok) return saveNow(); });
+    return saveNow();
   }).then(function () {
     booted = true;
     mountToday();
@@ -1527,6 +1620,13 @@ window.__app = {
   timelineMonth: function () { return ui.tlMonth; },
   searchHits: function () { return $$('#search-panel .hit').length; },
   storeCounts: function () { return countsOfStore(store); },
+  exportLast: function () { return lastExport; },
+  backupLast: function () { return lastBackup; },
+  restoreLast: function () { return lastRestore; },
+  modalOpen: function () { var m = document.getElementById('modal'); return !!m && m.hidden === false; },
+  modalTitle: function () { var h = document.querySelector('#modal .modal-box h3'); return h ? h.textContent : ''; },
+  modalText: function () { var p = document.querySelector('#modal .modal-box pre'); return p ? p.textContent : ''; },
+  monthDaysWithData: function (mk) { var n = 0; dayKeys().forEach(function (k) { if (k.slice(0, 7) === mk && dayHasData(k)) n++; }); return n; },
   flush: function () { return saveNow(); }
 };
 

@@ -6,11 +6,11 @@ using System.Windows.Forms;
 public class Options
 {
     public string DataDir;
-    public string LegacyPath;
     public string OutDir;
+#if !SHARE_BUILD
     public string ImagePath;
     public bool RealInput;
-    public bool ImportOnly;
+#endif
     public bool DevTools;
     public bool Help;
     public string Error;
@@ -20,22 +20,22 @@ public class Options
         var o = new Options();
         string exeDir = AppDomain.CurrentDomain.BaseDirectory;
         o.DataDir = Path.Combine(exeDir, "data");
-        o.LegacyPath = Path.GetFullPath(Path.Combine(exeDir, "..", "daily-todo-desktop", "data", "state.json"));
         for (int i = 0; i < args.Length; i++)
         {
             string a = args[i];
             if (a == "--help" || a == "-h") { o.Help = true; }
-            else if (a == "--realinput") { o.RealInput = true; }
-            else if (a == "--import") { o.ImportOnly = true; }
             else if (a == "--devtools") { o.DevTools = true; }
             else if (a == "--data" && i + 1 < args.Length) { o.DataDir = args[++i]; }
-            else if (a == "--legacy" && i + 1 < args.Length) { o.LegacyPath = args[++i]; }
+#if !SHARE_BUILD
+            else if (a == "--realinput") { o.RealInput = true; }
             else if (a == "--out" && i + 1 < args.Length) { o.OutDir = args[++i]; }
             else if (a == "--img" && i + 1 < args.Length) { o.ImagePath = args[++i]; }
+#endif
             else { o.Error = "无法识别的参数：" + a; return o; }
         }
+#if !SHARE_BUILD
         if (o.RealInput && string.IsNullOrEmpty(o.OutDir)) { o.Error = "--realinput 需要同时给出 --out <目录>"; return o; }
-        if (!File.Exists(o.LegacyPath)) o.LegacyPath = null;
+#endif
         return o;
     }
 
@@ -45,10 +45,11 @@ public class Options
                "直接双击即可使用。\r\n\r\n" +
                "可选参数：\r\n" +
                "  --data <目录>      指定数据目录（默认程序旁的 data）\r\n" +
-               "  --legacy <文件>    指定旧版 state.json 路径（仅读取）\r\n" +
+#if !SHARE_BUILD
                "  --out <目录>       验证输出目录\r\n" +
+               "  --img <图片文件>    验证流程里用来上传的本地图片\r\n" +
                "  --realinput        运行真实鼠标键盘验证流程并截图\r\n" +
-               "  --import           首次导入旧版数据后自动退出\r\n" +
+#endif
                "  --devtools         允许开发者工具\r\n";
     }
 }
@@ -68,7 +69,7 @@ internal static class Program
         if (opts.Help) { MessageBox.Show(Options.Usage(), "工作手记", MessageBoxButtons.OK, MessageBoxIcon.Information); return 0; }
         try
         {
-            var storage = new Storage(opts.DataDir, opts.LegacyPath);
+            var storage = new Storage(opts.DataDir);
             string lockPath = Path.Combine(storage.Dir, "instance.lock");
             FileStream guard;
             try
