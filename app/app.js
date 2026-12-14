@@ -87,7 +87,8 @@ var store = null;
 var ui = {
   view: 'today', date: todayKey(), month: monthOf(todayKey()),
   selected: null, selectedDay: '', search: '',
-  tlMonth: 'all', tlOrder: 'desc', showDone: true, theme: 'light', memoOpen: '', memoEdit: ''
+  tlMonth: 'all', tlOrder: 'desc', showDone: true, theme: 'light', memoOpen: '', memoEdit: '',
+  followUp: false, monthMode: 'done'
 };
 var booted = false;
 var mounted = '';
@@ -112,7 +113,10 @@ function normalizeStore(s) {
     d.tasks = d.tasks.filter(function (t) { return t && typeof t.id === 'string' && typeof t.text === 'string'; });
     d.tasks.forEach(function (t) { if (t.images && !Array.isArray(t.images)) t.images = []; });
     d.issues = d.issues.filter(function (i) { return i && typeof i.id === 'string'; });
-    d.issues.forEach(function (i) { if (!Array.isArray(i.images)) i.images = []; });
+    d.issues.forEach(function (i) {
+      if (!Array.isArray(i.images)) i.images = [];
+      if (i.status !== 'open' && i.status !== 'resolved') delete i.status;
+    });
     s.days[k] = d;
   });
   if (!Array.isArray(s.memos)) s.memos = [];
@@ -181,22 +185,33 @@ function doneTasksAll() {
 }
 
 /* ===================== 保存 ===================== */
-var saveTimer = null, dirty = false, saving = false;
+var saveTimer = null, dirty = false, saving = false, saveState = 'idle', saveError = '';
+function setSaveState(s, err) {
+  saveState = s; saveError = err || '';
+  var el = $('#save-state');
+  if (!el) return;
+  el.dataset.state = s;
+  el.hidden = s === 'idle';
+  el.textContent = s === 'saving' ? '保存中' : (s === 'failed' ? '未保存 · 重试' : '已存本机');
+  el.title = s === 'failed' ? '保存失败：' + saveError + '（点击重试）' : '';
+}
 function scheduleSave() {
   dirty = true;
+  setSaveState('saving');
   if (saveTimer) clearTimeout(saveTimer);
   saveTimer = setTimeout(function () { saveNow(); }, 220);
 }
 function saveNow() {
   if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
-  if (!store) return Promise.resolve();
-  if (!dirty && store.__saved) return Promise.resolve();
+  if (!store) return Promise.resolve(true);
+  if (!dirty && store.__saved && saveState !== 'failed') { setSaveState('saved'); return Promise.resolve(true); }
   dirty = false;
   store.updatedAt = nowIso();
   var text = JSON.stringify(store);
   saving = true;
-  return send('save', text).then(function () { saving = false; store.__saved = true; })
-    .catch(function (e) { saving = false; dirty = true; toast('保存失败：' + e.message); });
+  setSaveState('saving');
+  return send('save', text).then(function () { saving = false; store.__saved = true; setSaveState('saved'); return true; })
+    .catch(function (e) { saving = false; dirty = true; setSaveState('failed', e && e.message); return false; });
 }
 
 /* ===================== 提示 ===================== */
@@ -319,6 +334,39 @@ function addTask(date, text) {
   changed();
   return true;
 }
+// 补记：直接记为已完成；只有今天才写完成时刻，历史日不编造时间
+function addTaskDone(date, text) {
+  text = String(text || '').trim();
+  if (!text) return false;
+  var d = dayOf(date, true);
+  var t = { id: uid('t_'), text: text.slice(0, 500), done: true, createdAt: nowIso() };
+  if (date === todayKey()) t.doneAt = nowIso();
+  d.tasks.push(t);
+  changed();
+  return true;
+}
+var drafts = {};
+function draftOf(date) { if (!drafts[date]) drafts[date] = { quick: '', issue: null }; return drafts[date]; }
+function saveDraft() {
+  var dr = draftOf(ui.date);
+  var q = $('#quick-add'); if (q) dr.quick = q.value;
+  var wrap = $('#issue-form-wrap');
+  if (wrap && wrap.innerHTML.trim()) {
+    var p = $('#issue-project'), o = $('#issue-owner'), c = $('#issue-content');
+    dr.issue = { project: p ? p.value : '', owner: o ? o.value : '', content: c ? c.value : '' };
+  } else dr.issue = null;
+}
+function restoreDraft() {
+  var dr = draftOf(ui.date);
+  var q = $('#quick-add'); if (q) q.value = dr.quick || '';
+  var wrap = $('#issue-form-wrap');
+  if (!wrap) return;
+  if (dr.issue) {
+    showIssueForm();
+    var p = $('#issue-project'), o = $('#issue-owner'), c = $('#issue-content');
+    if (p) p.value = dr.issue.project; if (o) o.value = dr.issue.owner; if (c) c.value = dr.issue.content;
+  } else wrap.innerHTML = '';
+}
 function toggleTask(date, id) {
   var t = findTask(date, id); if (!t) return;
   if (t.done) { t.done = false; delete t.doneAt; }
@@ -374,7 +422,7 @@ function addIssue(date, f) {
   var d = dayOf(date, true);
   d.issues.push({
     id: uid('iss_'), project: String(f.project || '').slice(0, 200), owner: String(f.owner || '').slice(0, 100),
-    content: String(f.content || '').slice(0, 2000), createdAt: nowIso(), images: []
+    content: String(f.content || '').slice(0, 2000), createdAt: nowIso(), images: [], status: 'open'
   });
   changed();
 }
@@ -382,6 +430,24 @@ function updateIssue(date, id, patch) {
   var i = findIssue(date, id); if (!i) return;
   Object.keys(patch).forEach(function (k) { i[k] = patch[k]; });
   changed();
+}
+function issueStatus(i) { return i && (i.status === 'open' || i.status === 'resolved') ? i.status : 'legacy'; }
+function issueStatusLabel(s) { return s === 'open' ? '待跟进' : (s === 'resolved' ? '已解决' : '未分类'); }
+function issuesAll() {
+  var out = [];
+  dayKeys().forEach(function (date) { issuesOf(date).forEach(function (i) { out.push({ date: date, issue: i, status: issueStatus(i) }); }); });
+  return out;
+}
+function setIssueStatus(date, id, status) {
+  var i = findIssue(date, id); if (!i) return;
+  var prev = i.status;
+  if (status === 'legacy') delete i.status; else i.status = status;
+  changed();
+  toast('已标为' + issueStatusLabel(status), '撤销', function () {
+    var cur = findIssue(date, id); if (!cur) return;
+    if (prev === undefined) delete cur.status; else cur.status = prev;
+    changed();
+  });
 }
 function deleteIssue(date, id) {
   var d = dayOf(date); var i = d.issues.findIndex(function (x) { return x.id === id; });
@@ -517,8 +583,10 @@ function renderMini() {
   $('#mini').innerHTML = html;
 }
 function renderTopbar() {
-  var titles = { today: '今天', month: '月度回顾', timeline: '完成时间线', open: '待办', memo: '备忘录' };
-  $('#topbar-title').textContent = titles[ui.view] || '工作手记';
+  var titles = { month: '月度回顾', timeline: '完成时间线', open: '待办', memo: '备忘录' };
+  var t = titles[ui.view];
+  if (!t) t = ui.date === todayKey() ? '今天' : fmtLong(ui.date) + ' · 补记';
+  $('#topbar-title').textContent = t;
 }
 function renderAll() {
   renderNav(); renderMini(); renderTopbar();
@@ -595,35 +663,46 @@ function mountToday() {
   mounted = 'today';
   $('#view').scrollTop = 0;
   $('#view').innerHTML =
-    '<div class="view-inner">' +
+    '<div class="view-inner wide today-wrap">' +
     '<div class="day-head"><div class="day-title">' +
     '<button type="button" class="icon-btn" id="day-prev" title="前一天（Alt+←）">' + ICON.left + '</button>' +
     '<h1 id="day-label"></h1><span class="day-wd" id="day-wd"></span>' +
     '<button type="button" class="icon-btn" id="day-next" title="后一天（Alt+→）">' + ICON.right + '</button>' +
-    '<button type="button" class="ghost" id="day-today">今天</button>' +
     '<span class="day-badge" id="day-badge">今天</span>' +
+    '<span class="day-backfill" id="day-backfill" hidden></span>' +
+    '<button type="button" class="ghost" id="day-today">回到今天</button>' +
     '</div><div class="day-progress"><div class="bar"><i id="day-bar"></i></div><span id="day-count"></span></div></div>' +
     '<form class="quick" id="quick-form" autocomplete="off"><span class="quick-plus">＋</span>' +
-    '<input id="quick-add" type="text" maxlength="500" placeholder="写下一件要做的事，回车添加（按 n 聚焦）">' +
+    '<input id="quick-add" type="text" maxlength="500" placeholder="写下一件要做的事，回车添加（按 n 聚焦，Ctrl+回车直接记为已完成）">' +
     '<span class="quick-hint">回车</span></form>' +
+    '<div class="today-grid">' +
+    '<div class="today-main">' +
     '<section class="sec"><div class="sec-head"><h2>待办</h2><span class="sec-count" id="open-count"></span></div>' +
     '<div class="task-list" id="task-list"></div><div class="blank" id="open-blank">这一天还没有待办，在上面写一条按回车即可。</div></section>' +
     '<section class="sec" id="done-sec"><div class="sec-head"><h2>已完成</h2><span class="sec-count" id="done-count"></span><span class="spacer"></span>' +
-    '<button type="button" class="link" id="done-toggle"></button></div><div class="task-list" id="done-list"></div></section>' +
+    '<button type="button" class="link" id="done-toggle"></button></div><div class="task-list is-compact" id="done-list"></div></section>' +
+    '</div>' +
+    '<div class="today-side" id="today-side">' +
+    '<div id="today-side-default">' +
     '<section class="sec"><div class="sec-head"><h2>今日小结</h2><span class="spacer"></span><span class="sec-count" id="note-state">自动保存</span></div>' +
     '<textarea id="note-input" class="note" placeholder="今天做了什么、卡在哪里、明天接着做什么…"></textarea></section>' +
-    '<section class="sec"><div class="sec-head"><h2>稽核问题</h2><span class="sec-count" id="issue-count"></span><span class="spacer"></span>' +
+    '<section class="sec"><div class="sec-head"><h2 class="sec-link" id="issue-head" title="查看全部待跟进">稽核问题</h2><span class="sec-count" id="issue-count"></span><span class="spacer"></span>' +
     '<button type="button" class="ghost" id="issue-add">＋ 记录问题</button></div>' +
     '<div id="issue-form-wrap"></div><div class="issue-list" id="issue-list"></div></section>' +
-    '</div>';
+    '</div>' +
+    '<div id="today-follow" hidden></div>' +
+    '<div id="today-detail" hidden></div>' +
+    '</div></div></div>';
   updateToday();
 }
 function updateToday() {
   var d = ui.date, c = countsOf(d);
+  var isToday = d === todayKey();
   $('#day-label').textContent = fmtLong(d);
   $('#day-wd').textContent = weekday(d);
-  $('#day-badge').hidden = d !== todayKey();
-  $('#day-today').hidden = d === todayKey();
+  $('#day-badge').hidden = !isToday;
+  var bf = $('#day-backfill'); if (bf) { bf.hidden = isToday; bf.textContent = ' · 补记'; }
+  $('#day-today').hidden = isToday;
   $('#day-bar').style.width = (c.total ? Math.round(c.done / c.total * 100) : 0) + '%';
   $('#day-count').textContent = c.total ? (c.done + '/' + c.total + ' 已完成') : '暂无待办';
   var open = [], done = [];
@@ -661,6 +740,7 @@ function renderIssueList(date) {
     }).join('');
     return '<div class="issue-row" data-kind="issue" data-id="' + esc(i.id) + '" data-date="' + esc(date) + '">' +
       '<div class="issue-main"><div class="issue-head">' +
+      '<span class="tag ' + (issueStatus(i) === 'open' ? 'warn' : (issueStatus(i) === 'resolved' ? 'ok' : '')) + '">' + issueStatusLabel(issueStatus(i)) + '</span>' +
       (i.project ? '<span class="tag accent">' + esc(i.project) + '</span>' : '') +
       (i.owner ? '<span class="muted">' + esc(i.owner) + '</span>' : '') +
       '<span class="muted">' + fmtDateTime(i.createdAt) + '</span></div>' +
@@ -669,6 +749,33 @@ function renderIssueList(date) {
       '<div class="issue-actions"><button type="button" class="icon-btn danger" data-act="delete-issue" title="删除">' + ICON.trash + '</button></div></div>';
   }).join('');
   hydrateImages(list);
+}
+function followRow(e) {
+  var i = e.issue;
+  return '<div class="follow-row" data-follow-date="' + esc(e.date) + '" data-follow-id="' + esc(i.id) + '">' +
+    '<div class="follow-main"><div class="follow-head">' +
+    (i.project ? '<span class="tag accent">' + esc(i.project) + '</span>' : '<span class="tag">未填项目</span>') +
+    (i.owner ? '<span class="muted">' + esc(i.owner) + '</span>' : '') +
+    '<span class="tag ' + (e.status === 'open' ? 'warn' : (e.status === 'resolved' ? 'ok' : '')) + '">' + issueStatusLabel(e.status) + '</span></div>' +
+    '<div class="follow-text">' + esc(String(i.content || '（无内容）').slice(0, 90)) + '</div>' +
+    '<div class="follow-meta">记录日 ' + fmtLong(e.date) + '</div></div>' +
+    '<div class="follow-actions">' +
+    (e.status === 'legacy' ? '<button type="button" class="btn" data-follow-act="open">标为待跟进</button>' : '') +
+    (e.status === 'resolved' ? '' : '<button type="button" class="btn" data-follow-act="resolved">已解决</button>') +
+    '</div></div>';
+}
+function renderFollowUp() {
+  var box = $('#today-follow');
+  if (!box) return;
+  var all = issuesAll();
+  var open = all.filter(function (e) { return e.status === 'open'; }).reverse();
+  var legacy = all.filter(function (e) { return e.status === 'legacy'; }).reverse();
+  var html = '<div class="sec-head"><h2>全部待跟进</h2><span class="sec-count">' + open.length + ' 条</span><span class="spacer"></span>' +
+    '<button type="button" class="ghost" id="follow-back">返回</button></div>' +
+    '<div class="follow-note">只统计标为「待跟进」的问题；历史记录标为「未分类」，不计入欠账。</div>';
+  html += open.length ? '<div class="follow-list">' + open.map(followRow).join('') + '</div>' : '<div class="blank">没有待跟进的问题。</div>';
+  if (legacy.length) html += '<div class="sec-head"><h2>未分类</h2><span class="sec-count">' + legacy.length + ' 条</span></div><div class="follow-list">' + legacy.map(followRow).join('') + '</div>';
+  box.innerHTML = html;
 }
 function showIssueForm() {
   var wrap = $('#issue-form-wrap');
@@ -708,6 +815,32 @@ function monthStats(mk) {
   });
   return { days: days, tasks: tasks, done: done, issues: issues, carried: carried, rate: tasks ? Math.round(done / tasks * 100) : 0 };
 }
+function monthDoneEntries(mk) {
+  return doneTasksAll().filter(function (e) { return e.doneKey.slice(0, 7) === mk; });
+}
+function monthDoneByDay(mk) {
+  var map = {}, order = [];
+  monthDoneEntries(mk).forEach(function (e) {
+    if (!map[e.doneKey]) { map[e.doneKey] = []; order.push(e.doneKey); }
+    map[e.doneKey].push(e);
+  });
+  order.sort();
+  return { map: map, order: order };
+}
+function buildMonthDoneSheet(mk) {
+  var rows = monthDoneEntries(mk).map(function (e) {
+    return [e.doneKey, weekday(e.doneKey), e.time || '', e.task.text, e.date, e.task.from || '', (e.task.images || []).length];
+  });
+  rows.sort(function (a, b) { return a[0] + ' ' + (a[2] || '00:00') < b[0] + ' ' + (b[2] || '00:00') ? 1 : -1; });
+  return {
+    name: '本月完成',
+    cols: [
+      { t: '完成日期', w: 12, k: 'c' }, { t: '星期', w: 7, k: 'c' }, { t: '完成时间', w: 10, k: 'c' },
+      { t: '内容', w: 50, k: 't' }, { t: '记录日期', w: 12, k: 'c' }, { t: '来自', w: 12, k: 'c' }, { t: '图片数', w: 10, k: 'n' }
+    ],
+    rows: rows
+  };
+}
 function mountMonth() {
   mounted = 'month';
   $('#view').scrollTop = 0;
@@ -717,15 +850,57 @@ function mountMonth() {
     '<h1 id="month-label"></h1>' +
     '<button type="button" class="icon-btn" id="month-next" title="下个月（]）">' + ICON.right + '</button>' +
     '<button type="button" class="ghost" id="month-today">回到本月</button>' +
-    '<button type="button" class="ghost" id="month-export">导出本月 Excel</button></div>' +
-    '<div class="stats" id="month-stats"></div>' +
-    '<div class="month-grid"><div class="cal" id="cal"></div><div class="day-panel" id="day-panel"></div></div>' +
+    '<span class="spacer"></span>' +
+    '<button type="button" class="ghost" id="month-export">导出本月 Excel</button>' +
+    '<button type="button" class="ghost" id="month-export-done">导出本月完成清单</button></div>' +
+    '<div class="mode-switch" id="month-modes"></div>' +
+    '<div id="month-body"></div>' +
     '</div>';
   updateMonth();
 }
 function updateMonth() {
   var mk = ui.month;
   $('#month-label').textContent = (+mk.slice(0, 4)) + '年' + (+mk.slice(5, 7)) + '月';
+  var mode = ui.monthMode === 'record' ? 'record' : 'done';
+  $('#month-modes').innerHTML =
+    '<button type="button" class="mode-btn' + (mode === 'done' ? ' is-active' : '') + '" data-month-mode="done">本月完成 ' + monthDoneEntries(mk).length + '</button>' +
+    '<span class="mode-sep">｜</span>' +
+    '<button type="button" class="mode-btn' + (mode === 'record' ? ' is-active' : '') + '" data-month-mode="record">按记录日看</button>';
+  if (mode === 'record') renderMonthRecord(mk); else renderMonthDone(mk);
+}
+function renderMonthDone(mk) {
+  var body = $('#month-body');
+  if (!body) return;
+  if (!body.querySelector('#cal')) body.innerHTML = '<div class="month-grid"><div class="cal is-compact" id="cal"></div><div class="month-list" id="month-list"></div></div>';
+  var cells = monthCells(mk), today = todayKey(), byDay = monthDoneByDay(mk);
+  if (ui.selectedDay && ui.selectedDay.slice(0, 7) !== mk) ui.selectedDay = '';
+  var html = '<div class="cal-week"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div><div class="cal-cells">';
+  cells.forEach(function (c) {
+    var doneN = (byDay.map[c.date] || []).length;
+    var cls = 'cal-cell is-compact' + (c.inMonth ? '' : ' is-outside') + (c.date === today ? ' is-today' : '') + (c.date === ui.selectedDay ? ' is-selected' : '');
+    html += '<button type="button" class="' + cls + '" data-date="' + c.date + '">' +
+      '<span class="cal-top"><span class="cal-num">' + (+c.date.slice(8)) + '</span>' +
+      (c.c.issues ? '<span class="cal-flag" title="问题 ' + c.c.issues + ' 条">问题</span>' : '') + '</span>' +
+      '<span class="cal-done' + (doneN ? '' : ' is-zero') + '">' + (doneN ? doneN + ' 完成' : '—') + '</span></button>';
+  });
+  $('#cal').innerHTML = html + '</div>';
+  var list = byDay.order.length ? byDay.order.map(function (k) {
+    var items = byDay.map[k];
+    return '<div class="ml-day' + (k === ui.selectedDay ? ' is-selected' : '') + '" data-ml-date="' + k + '">' +
+      '<div class="ml-head"><b>' + fmtLong(k) + '</b><span class="muted">' + weekday(k) + '</span><span class="tag ok">' + items.length + ' 项</span></div>' +
+      items.map(function (e) {
+        return '<div class="ml-item" data-kind="task" data-id="' + esc(e.task.id) + '" data-date="' + esc(e.date) + '">' +
+          '<span class="ml-time">' + (e.time || '—') + '</span><span class="ml-text">' + esc(e.task.text) + '</span>' +
+          (e.date !== k ? '<span class="ml-src">记录于 ' + fmtShort(e.date) + '</span>' : '') +
+          (e.task.from ? '<span class="ml-src">来自 ' + fmtShort(e.task.from) + '</span>' : '') + '</div>';
+      }).join('') + '</div>';
+  }).join('') : '<div class="blank">这个月还没有完成的事项。</div>';
+  $('#month-list').innerHTML = list;
+}
+function renderMonthRecord(mk) {
+  var body = $('#month-body');
+  if (!body) return;
+  if (!body.querySelector('#month-stats')) body.innerHTML = '<div class="stats" id="month-stats"></div><div class="month-grid"><div class="cal" id="cal"></div><div class="day-panel" id="day-panel"></div></div>';
   var s = monthStats(mk);
   $('#month-stats').innerHTML =
     '<div class="stat"><b>' + s.days + '</b><span>天有记录</span></div>' +
@@ -784,27 +959,23 @@ function mountTimeline() {
   $('#view').scrollTop = 0;
   $('#view').innerHTML =
     '<div class="view-inner">' +
-    '<div class="tl-head-bar"><div class="chips" id="tl-chips"></div><span class="spacer" style="flex:1"></span>' +
-    '<button type="button" class="ghost" id="tl-order"></button></div>' +
+    '<div class="tl-head-bar"><div class="chips" id="tl-chips"></div></div>' +
     '<div id="tl-list"></div></div>';
   updateTimeline();
 }
 function updateTimeline() {
   var all = doneTasksAll();
-  var months = {};
-  all.forEach(function (e) { months[e.doneKey.slice(0, 7)] = (months[e.doneKey.slice(0, 7)] || 0) + 1; });
-  var keys = Object.keys(months).sort().reverse();
-  var chips = '<button type="button" class="chip' + (ui.tlMonth === 'all' ? ' is-active' : '') + '" data-tl-month="all">全部 ' + all.length + '</button>';
-  keys.forEach(function (mk) {
-    chips += '<button type="button" class="chip' + (ui.tlMonth === mk ? ' is-active' : '') + '" data-tl-month="' + mk + '">' +
-      (+mk.slice(0, 4)) + '年' + (+mk.slice(5, 7)) + '月 ' + months[mk] + '</button>';
-  });
+  var thisM = monthOf(todayKey()), lastM = addMonths(thisM, -1);
+  var custom = ui.tlMonth !== 'all' && ui.tlMonth !== thisM && ui.tlMonth !== lastM;
+  var chips = '<button type="button" class="chip' + (ui.tlMonth === 'all' ? ' is-active' : '') + '" data-tl-month="all">全部</button>' +
+    '<button type="button" class="chip' + (ui.tlMonth === thisM ? ' is-active' : '') + '" data-tl-month="' + thisM + '">本月</button>' +
+    '<button type="button" class="chip' + (ui.tlMonth === lastM ? ' is-active' : '') + '" data-tl-month="' + lastM + '">上月</button>' +
+    '<label class="chip is-pick' + (custom ? ' is-active' : '') + '">选月份<input type="month" id="tl-pick" value="' + esc(custom ? ui.tlMonth : '') + '"></label>';
   $('#tl-chips').innerHTML = chips;
-  $('#tl-order').textContent = ui.tlOrder === 'desc' ? '最新在前 ⇅' : '最早在前 ⇅';
   var list = all.filter(function (e) { return ui.tlMonth === 'all' || e.doneKey.slice(0, 7) === ui.tlMonth; });
   list.sort(function (a, b) {
     var ka = a.doneKey + ' ' + (a.time || '00:00'), kb = b.doneKey + ' ' + (b.time || '00:00');
-    return ui.tlOrder === 'desc' ? (kb < ka ? -1 : kb > ka ? 1 : 0) : (ka < kb ? -1 : ka > kb ? 1 : 0);
+    return kb < ka ? -1 : (kb > ka ? 1 : 0);
   });
   if (!list.length) { $('#tl-list').innerHTML = '<div class="blank">这个范围内还没有完成的事项。</div>'; return; }
   var groups = [], cur = null;
@@ -816,15 +987,16 @@ function updateTimeline() {
     var head = '<div class="tl-head"><span class="tl-date">' + fmtLong(g.key) + '</span><span class="tl-wd">' + weekday(g.key) + '</span>' +
       (g.items.length >= 3 ? '<span class="tag ok">集中完成</span>' : '') +
       '<span class="tl-count">完成 ' + g.items.length + ' 项</span></div>';
+    var prevTime = null;
     var items = g.items.map(function (e) {
       var t = e.task;
-      var meta = [];
-      if (e.date !== g.key) meta.push('记录于 ' + fmtShort(e.date));
-      if (t.from) meta.push('来自 ' + fmtShort(t.from));
-      return '<div class="tl-item" data-kind="task" data-id="' + esc(t.id) + '" data-date="' + esc(e.date) + '">' +
-        '<span class="tl-time">' + (e.time || '—') + '</span><span class="tl-dot"></span>' +
+      var showTime = e.time !== prevTime;
+      prevTime = e.time;
+      return '<div class="tl-item' + (showTime ? '' : ' is-same-minute') + '" data-kind="task" data-id="' + esc(t.id) + '" data-date="' + esc(e.date) + '">' +
+        '<span class="tl-time">' + (showTime ? (e.time || '—') : '') + '</span><span class="tl-dot"></span>' +
         '<div class="tl-body"><div class="tl-text">' + esc(t.text) + '</div>' +
-        (meta.length ? '<div class="tl-meta">' + meta.join(' · ') + '</div>' : '') + '</div></div>';
+        (t.from ? '<div class="tl-meta">来自 ' + fmtShort(t.from) + '</div>' : '') + '</div>' +
+        (e.date !== g.key ? '<span class="tl-src">记录于 ' + fmtShort(e.date) + '</span>' : '') + '</div>';
     }).join('');
     return '<div class="tl-group">' + head + '<div class="tl-items">' + items + '</div></div>';
   }).join('');
@@ -837,23 +1009,63 @@ function mountOpen() {
   $('#view').innerHTML = '<div class="view-inner"><div id="open-list"></div></div>';
   updateOpen();
 }
+function moveTaskTo(date, id, target) {
+  if (!target || target === date) return;
+  var d = dayOf(date), i = d.tasks.findIndex(function (x) { return x.id === id; });
+  if (i < 0) return;
+  var t = d.tasks.splice(i, 1)[0];
+  dayOf(target, true).tasks.push(t);
+  if (ui.selected && ui.selected.id === id) ui.selected = { kind: 'task', date: target, id: id };
+  changed();
+  toast('已移到 ' + fmtShort(target), '撤销', function () {
+    var cur = dayOf(target), k = cur.tasks.findIndex(function (x) { return x.id === id; });
+    if (k < 0) return;
+    var back = cur.tasks.splice(k, 1)[0];
+    var orig = dayOf(date, true);
+    orig.tasks.splice(Math.min(i, orig.tasks.length), 0, back);
+    if (ui.selected && ui.selected.id === id) ui.selected = { kind: 'task', date: date, id: id };
+    changed();
+  });
+}
 function updateOpen() {
   var all = openTasksAll();
-  if (!all.length) { $('#open-list').innerHTML = '<div class="blank">没有未完成的待办。</div>'; return; }
-  var groups = {}, order = [];
-  all.forEach(function (e) { if (!groups[e.date]) { groups[e.date] = []; order.push(e.date); } groups[e.date].push(e.task); });
-  var today = todayKey();
-  $('#open-list').innerHTML = order.map(function (date) {
-    var list = groups[date];
-    var overdue = date < today;
-    return '<div class="open-group"><div class="open-head"><b>' + fmtLong(date) + '</b><span>' + weekday(date) + '</span>' +
-      (date === today ? '<span class="tag accent">今天</span>' : '') + (overdue ? '<span class="tag warn">已过期</span>' : '') +
-      '<span class="tag">' + list.length + ' 项</span></div><div class="task-list" data-open-date="' + date + '"></div></div>';
+  var box = $('#open-list');
+  if (!box) return;
+  if (!all.length) { box.innerHTML = '<div class="blank">没有未完成的待办。</div>'; return; }
+  var today = todayKey(), tomorrow = addDays(today, 1);
+  var groups = [
+    { key: 'today', title: '今天', sub: fmtLong(today), items: [] },
+    { key: 'past', title: '此前未完', sub: '早于今天', items: [] },
+    { key: 'future', title: '以后', sub: '晚于今天', items: [] }
+  ];
+  all.forEach(function (e) {
+    if (e.date === today) groups[0].items.push(e);
+    else if (e.date < today) groups[1].items.push(e);
+    else groups[2].items.push(e);
+  });
+  box.innerHTML = groups.map(function (g) {
+    return '<div class="open-group"><div class="open-head"><b>' + g.title + '</b><span>' + g.sub + '</span>' +
+      '<span class="tag">' + g.items.length + ' 项</span></div>' +
+      '<div class="task-list" data-open-group="' + g.key + '"></div>' +
+      (g.items.length ? '' : '<div class="blank">这一组没有待办。</div>') + '</div>';
   }).join('');
-  order.forEach(function (date) {
-    var box = $('[data-open-date="' + date + '"]');
-    box.innerHTML = '';
-    groups[date].forEach(function (t) { box.appendChild(taskNode(t, date)); });
+  groups.forEach(function (g) {
+    var list = $('[data-open-group="' + g.key + '"]');
+    if (!list) return;
+    g.items.forEach(function (e) {
+      var row = taskNode(e.task, e.date);
+      list.appendChild(row);
+      var moves = [];
+      if (e.date !== today) moves.push({ act: 'today', label: '移到今天 ' + fmtShort(today) });
+      if (e.date !== tomorrow) moves.push({ act: 'tomorrow', label: '排到明天 ' + fmtShort(tomorrow) });
+      if (!moves.length) return;
+      var mv = document.createElement('div');
+      mv.className = 'task-move';
+      mv.innerHTML = moves.map(function (m) {
+        return '<button type="button" class="btn is-mini" data-move="' + m.act + '" data-move-date="' + esc(e.date) + '" data-move-id="' + esc(e.task.id) + '">' + m.label + '</button>';
+      }).join('');
+      list.appendChild(mv);
+    });
   });
 }
 
@@ -933,18 +1145,38 @@ function saveMemoForm() {
 }
 
 /* ===================== 详情面板 ===================== */
+// 只有「待办」的详情替换右栏；问题记录仍用右侧滑出面板，右栏列表保持可见
+function inSide() {
+  return !!ui.selected && ui.selected.kind === 'task' && ui.view === 'today' &&
+    !!(window.matchMedia && window.matchMedia('(min-width: 1080px)').matches) && !!$('#today-detail');
+}
+function sideHost() { return inSide() ? $('#today-detail') : null; }
+function syncSide() {
+  var side = $('#today-detail'), def = $('#today-side-default'), fol = $('#today-follow');
+  if (!side || !def || !fol) return;
+  var hasSel = inSide();
+  side.hidden = !hasSel;
+  if (!hasSel) side.innerHTML = '';
+  def.hidden = hasSel || !!ui.followUp;
+  fol.hidden = hasSel || !ui.followUp;
+  if (!hasSel && ui.followUp) renderFollowUp();
+}
 function renderDetail() {
   var app = $('#app'), panel = $('#detail'), sel = ui.selected;
-  if (!sel) { app.classList.remove('has-detail'); panel.hidden = true; panel.innerHTML = ''; return; }
+  var side = sideHost();
+  var host = side || panel;
+  if (!sel) { app.classList.remove('has-detail'); panel.hidden = true; panel.innerHTML = ''; syncSide(); return; }
   var t = sel.kind === 'task' ? findTask(sel.date, sel.id) : null;
   var i = sel.kind === 'issue' ? findIssue(sel.date, sel.id) : null;
-  if (!t && !i) { ui.selected = null; app.classList.remove('has-detail'); panel.hidden = true; panel.innerHTML = ''; return; }
-  app.classList.add('has-detail'); panel.hidden = false;
+  if (!t && !i) { ui.selected = null; app.classList.remove('has-detail'); panel.hidden = true; panel.innerHTML = ''; syncSide(); return; }
+  if (side) { panel.hidden = true; panel.innerHTML = ''; app.classList.remove('has-detail'); }
+  else { app.classList.add('has-detail'); panel.hidden = false; }
+  syncSide();
   if (t) {
     var taskShots = (t.images || []).map(function (im) {
       return '<div class="shot"><img data-img="' + esc(im.id) + '" alt="截图"><button type="button" data-del-img="' + esc(im.id) + '" title="删除这张图">✕</button></div>';
     }).join('');
-    panel.innerHTML =
+    host.innerHTML =
       '<div class="detail-head"><span class="kind">待办 · ' + fmtLong(sel.date) + '</span><span class="spacer"></span>' +
       '<button type="button" class="icon-btn" id="detail-close" title="关闭（Esc）">' + ICON.close + '</button></div>' +
       '<div class="detail-body">' +
@@ -964,12 +1196,12 @@ function renderDetail() {
       '<input type="file" id="d-file" accept="image/*" multiple hidden></div>' +
       '</div>';
     $('#d-text').value = t.text;
-    hydrateImages(panel);
+    hydrateImages(host);
   } else {
     var shots = (i.images || []).map(function (im) {
       return '<div class="shot"><img data-img="' + esc(im.id) + '" alt="截图"><button type="button" data-del-img="' + esc(im.id) + '" title="删除这张图">✕</button></div>';
     }).join('');
-    panel.innerHTML =
+    host.innerHTML =
       '<div class="detail-head"><span class="kind">问题记录 · ' + fmtLong(sel.date) + '</span><span class="spacer"></span>' +
       '<button type="button" class="icon-btn" id="detail-close" title="关闭（Esc）">' + ICON.close + '</button></div>' +
       '<div class="detail-body">' +
@@ -984,7 +1216,7 @@ function renderDetail() {
     $('#d-project').value = i.project || '';
     $('#d-owner').value = i.owner || '';
     $('#d-content').value = i.content || '';
-    hydrateImages(panel);
+    hydrateImages(host);
   }
 }
 
@@ -1012,6 +1244,7 @@ function moveSelection(dir) {
 function go(view) {
   if (ui.view === view) return;
   ui.view = view;
+  ui.followUp = false;
   var v = $('#view');
   v.scrollTop = 0;
   if (view === 'today') mountToday();
@@ -1022,10 +1255,14 @@ function go(view) {
   renderNav(); renderTopbar(); applySelection(); renderDetail();
 }
 function setDate(date) {
+  saveDraft();
   ui.date = date;
   ui.month = monthOf(date);
+  ui.followUp = false;
+  if (ui.selected && ui.selected.date !== date) ui.selected = null;
   if (ui.view !== 'today') { ui.view = 'today'; mountToday(); }
   else updateToday();
+  restoreDraft();
   renderNav(); renderMini(); renderTopbar(); applySelection(); renderDetail();
 }
 function setMonth(mk) {
@@ -1127,16 +1364,17 @@ function buildAllSheets() {
 }
 function openFolder(path) { send('openFolder', path).catch(function () { }); }
 function exportFile(kind) {
-  var payload = kind === 'month'
-    ? { fileName: '月度回顾-' + ui.month + '.xlsx', sheets: [buildMonthSheet(ui.month)] }
-    : { fileName: '全部数据-' + stamp() + '.xlsx', sheets: buildAllSheets() };
-  return saveNow().then(function () { return send('exportXlsx', JSON.stringify(payload)); })
+  var payload;
+  if (kind === 'month') payload = { fileName: '月度回顾-' + ui.month + '.xlsx', sheets: [buildMonthSheet(ui.month)] };
+  else if (kind === 'monthDone') payload = { fileName: '本月完成清单-' + ui.month + '.xlsx', sheets: [buildMonthDoneSheet(ui.month)] };
+  else payload = { fileName: '全部数据-' + stamp() + '.xlsx', sheets: buildAllSheets() };
+  return saveNow().then(function (ok) { if (!ok) throw new Error('数据还没保存成功，请先点「未保存 · 重试」。'); return send('exportXlsx', JSON.stringify(payload)); })
     .then(function (res) {
       var r = JSON.parse(res);
       lastExport = { kind: kind, month: ui.month, path: r.path, file: r.file, rows: r.rows, sheets: r.sheets, overwritten: !!r.overwritten };
       showModal('导出完成',
         '文件已保存到：\n' + r.path + '\n\n' +
-        '工作表：' + r.sheets + ' 个' + (kind === 'all' ? '（每天记录、待办、已完成、问题、备忘录）' : '（' + (+ui.month.slice(5, 7)) + ' 月月度回顾）') + '\n' +
+        '工作表：' + r.sheets + ' 个' + (kind === 'all' ? '（每天记录、待办、已完成、问题、备忘录）' : (kind === 'monthDone' ? '（本月完成清单）' : '（' + (+ui.month.slice(5, 7)) + ' 月月度回顾）')) + '\n' +
         '数据行：' + r.rows + ' 行（不含表头）\n' +
         (r.overwritten ? '同名文件已更新。\n' : '') +
         '生成时间：' + new Date().toLocaleString('zh-CN'),
@@ -1145,8 +1383,9 @@ function exportFile(kind) {
     .catch(function (e) { showModal('导出失败', String(e && e.message || e), [{ label: '知道了' }]); });
 }
 function exportMonth() { return exportFile('month'); }
+function exportMonthDone() { return exportFile('monthDone'); }
 function runBackup() {
-  return saveNow().then(function () { return send('backup', ''); })
+  return saveNow().then(function (ok) { if (!ok) throw new Error('数据还没保存成功，请先点「未保存 · 重试」。'); return send('backup', ''); })
     .then(function (res) {
       var r = JSON.parse(res);
       lastBackup = { path: r.path, file: r.file, images: r.images, bytes: r.bytes };
@@ -1173,7 +1412,7 @@ function countsTable(cur, bak) {
   return out.join('\n');
 }
 function runRestore() {
-  return saveNow().then(function () { return send('restorePick', ''); })
+  return saveNow().then(function (ok) { if (!ok) throw new Error('数据还没保存成功，请先点「未保存 · 重试」。'); return send('restorePick', ''); })
     .then(function (res) {
       var r = JSON.parse(res);
       if (r.cancelled) return;
@@ -1251,13 +1490,28 @@ function bind() {
     if (t.closest('#day-today')) { setDate(todayKey()); return; }
     if (t.closest('#done-toggle')) { ui.showDone = !ui.showDone; updateToday(); return; }
     if (t.closest('#issue-add')) { showIssueForm(); return; }
+    if (t.closest('#issue-head')) { ui.followUp = true; renderDetail(); return; }
+    if (t.closest('#follow-back')) { ui.followUp = false; renderDetail(); return; }
+    var fa = t.closest('[data-follow-act]');
+    if (fa) { var fr = fa.closest('.follow-row'); if (fr) setIssueStatus(fr.dataset.followDate, fr.dataset.followId, fa.dataset.followAct); return; }
+    if (t.closest('#save-state')) { saveNow(); return; }
     if (t.closest('#issue-cancel')) { var w = $('#issue-form-wrap'); if (w) w.innerHTML = ''; return; }
     if (t.closest('#month-prev')) { setMonth(addMonths(ui.month, -1)); return; }
     if (t.closest('#month-next')) { setMonth(addMonths(ui.month, 1)); return; }
     if (t.closest('#month-today')) { setMonth(monthOf(todayKey())); return; }
     if (t.closest('#month-export')) { exportMonth(); return; }
+    if (t.closest('#month-export-done')) { exportMonthDone(); return; }
+    var mm = t.closest('[data-month-mode]');
+    if (mm) { ui.monthMode = mm.dataset.monthMode === 'record' ? 'record' : 'done'; updateMonth(); return; }
+    var mv = t.closest('[data-move]');
+    if (mv) { moveTaskTo(mv.dataset.moveDate, mv.dataset.moveId, mv.dataset.move === 'today' ? todayKey() : addDays(todayKey(), 1)); return; }
     var cell = t.closest('.cal-cell');
-    if (cell) { ui.selectedDay = cell.dataset.date; updateMonth(); return; }
+    if (cell) {
+      ui.selectedDay = cell.dataset.date; updateMonth();
+      var dayNode = document.querySelector('.ml-day[data-ml-date="' + cell.dataset.date + '"]');
+      if (dayNode && dayNode.scrollIntoView) dayNode.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      return;
+    }
     if (t.closest('#day-open')) { setDate(ui.selectedDay); return; }
     if (t.closest('#memo-new')) { showMemoForm(''); return; }
     if (t.closest('#memo-cancel')) { cancelMemoForm(); return; }
@@ -1265,7 +1519,6 @@ function bind() {
     if (memoBtn) { var mrow0 = memoBtn.closest('.memo-row'); if (mrow0) memoAction(memoBtn.dataset.memoAct, mrow0.dataset.id); return; }
     var chip = t.closest('[data-tl-month]');
     if (chip) { ui.tlMonth = chip.dataset.tlMonth; updateTimeline(); return; }
-    if (t.closest('#tl-order')) { ui.tlOrder = ui.tlOrder === 'desc' ? 'asc' : 'desc'; updateTimeline(); return; }
     if (t.closest('#detail-close')) { ui.selected = null; applySelection(); renderDetail(); return; }
     if (t.closest('#d-toggle')) { if (ui.selected) toggleTask(ui.selected.date, ui.selected.id); return; }
     if (t.closest('#d-carry')) { if (ui.selected) carryTask(ui.selected.date, ui.selected.id, addDays(ui.selected.date, 1)); return; }
@@ -1352,6 +1605,7 @@ function bind() {
         project: $('#issue-project').value, owner: $('#issue-owner').value, content: $('#issue-content').value
       });
       var w = $('#issue-form-wrap'); if (w) w.innerHTML = '';
+      draftOf(ui.date).issue = null;
       return;
     }
     if (e.target.id === 'memo-form') { e.preventDefault(); saveMemoForm(); return; }
@@ -1360,6 +1614,7 @@ function bind() {
   document.addEventListener('input', function (e) {
     var t = e.target;
     if (t.id === 'note-input') { setNote(ui.date, t.value); return; }
+    if (t.id === 'quick-add') { draftOf(ui.date).quick = t.value; return; }
     if (t.id === 'search-input') { ui.search = t.value; renderSearch(); return; }
     if (t.id === 'd-text' && ui.selected) {
       var task = findTask(ui.selected.date, ui.selected.id);
@@ -1381,6 +1636,7 @@ function bind() {
   document.addEventListener('change', function (e) {
     var t = e.target;
     if (t.id === 'd-date' && ui.selected && t.value) { moveTaskDate(ui.selected.date, ui.selected.id, t.value); return; }
+    if (t.id === 'tl-pick' && t.value) { ui.tlMonth = t.value; updateTimeline(); return; }
     if (t.id === 'd-file' && ui.selected) {
       addImages(ui.selected.date, ui.selected.kind, ui.selected.id, t.files);
       t.value = '';
@@ -1399,6 +1655,16 @@ function bind() {
   });
 
   document.addEventListener('keydown', onKey);
+  document.addEventListener('keydown', function (e) {
+    var t = e.target;
+    if (!t || t.id !== 'quick-add') return;
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      if (addTaskDone(ui.date, t.value)) { t.value = ''; draftOf(ui.date).quick = ''; }
+      t.focus();
+    }
+  });
+  window.addEventListener('resize', function () { if (ui.selected) renderDetail(); else syncSide(); });
   document.addEventListener('keydown', function (e) {
     var t = e.target;
     if (!t || (t.id !== 'memo-title' && t.id !== 'memo-content')) return;
@@ -1479,7 +1745,7 @@ function onKey(e) {
     if ($('#modal') && !$('#modal').hidden) { $('#modal').hidden = true; return; }
     var lb = $('.lightbox'); if (lb) { lb.remove(); return; }
     if (ui.memoEdit) { cancelMemoForm(); return; }
-    if (t && t.id === 'quick-add') { t.value = ''; t.blur(); e.preventDefault(); return; }
+    if (t && t.id === 'quick-add') { t.value = ''; draftOf(ui.date).quick = ''; t.blur(); e.preventDefault(); return; }
     if (isEditable(t)) { t.blur(); return; }
     if ($('#search-panel')) { closeSearch(); return; }
     if (ui.selected) { ui.selected = null; applySelection(); renderDetail(); }
@@ -1599,7 +1865,7 @@ window.__app = {
   imgReady: function (d, kind, id) {
     var e = findEntry(d, kind, id);
     if (!e || !e.images || !e.images.length) return false;
-    var img = document.querySelector('#detail .shot img[data-img="' + e.images[0].id + '"]');
+    var img = document.querySelector('#today-detail .shot img[data-img="' + e.images[0].id + '"]') || document.querySelector('#detail .shot img[data-img="' + e.images[0].id + '"]');
     return !!(img && img.src && img.src.indexOf('data:image/') === 0);
   },
   lightboxOpen: function () { return !!document.querySelector('.lightbox'); },
@@ -1626,6 +1892,21 @@ window.__app = {
   modalOpen: function () { var m = document.getElementById('modal'); return !!m && m.hidden === false; },
   modalTitle: function () { var h = document.querySelector('#modal .modal-box h3'); return h ? h.textContent : ''; },
   modalText: function () { var p = document.querySelector('#modal .modal-box pre'); return p ? p.textContent : ''; },
+  monthMode: function () { return ui.monthMode; },
+  lastTask: function (d) { var l = tasksOf(d); if (!l.length) return ''; var t = l[l.length - 1]; return t.id + '|' + (t.done ? '1' : '0') + '|' + (t.doneAt || ''); },
+  monthDoneCount: function (mk) { return monthDoneEntries(mk || ui.month).length; },
+  saveState: function () { return saveState; },
+  followCount: function () { return issuesAll().filter(function (e) { return e.status === 'open'; }).length; },
+  legacyIssueCount: function () { return issuesAll().filter(function (e) { return e.status === 'legacy'; }).length; },
+  issueStatusOf: function (date, id) { var i = findIssue(date, id); return i ? issueStatus(i) : ''; },
+  openGroupCount: function (key) { return document.querySelectorAll('[data-open-group="' + key + '"] .task-row').length; },
+  moveButtons: function () { return $$('.task-move [data-move]').length; },
+  tlSameMinute: function () { return $$('#tl-list .tl-item.is-same-minute').length; },
+  tlTimePrinted: function () { return $$('#tl-list .tl-time').filter(function (n) { return n.textContent.trim() !== ''; }).length; },
+  backfill: function () { var n = $('#day-backfill'); return !n || n.hidden ? '' : n.textContent; },
+  topbarTitle: function () { var n = $('#topbar-title'); return n ? n.textContent : ''; },
+  draftQuick: function (d) { return draftOf(d || ui.date).quick; },
+  sideMode: function () { var n = $('#today-detail'); return n && !n.hidden ? 'detail' : (ui.followUp ? 'follow' : 'default'); },
   monthDaysWithData: function (mk) { var n = 0; dayKeys().forEach(function (k) { if (k.slice(0, 7) === mk && dayHasData(k)) n++; }); return n; },
   flush: function () { return saveNow(); }
 };

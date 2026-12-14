@@ -7,10 +7,8 @@ public class Options
 {
     public string DataDir;
     public string OutDir;
-#if !SHARE_BUILD
     public string ImagePath;
     public bool RealInput;
-#endif
     public bool DevTools;
     public bool Help;
     public string Error;
@@ -24,18 +22,14 @@ public class Options
         {
             string a = args[i];
             if (a == "--help" || a == "-h") { o.Help = true; }
+            else if (a == "--realinput") { o.RealInput = true; }
             else if (a == "--devtools") { o.DevTools = true; }
             else if (a == "--data" && i + 1 < args.Length) { o.DataDir = args[++i]; }
-#if !SHARE_BUILD
-            else if (a == "--realinput") { o.RealInput = true; }
             else if (a == "--out" && i + 1 < args.Length) { o.OutDir = args[++i]; }
             else if (a == "--img" && i + 1 < args.Length) { o.ImagePath = args[++i]; }
-#endif
             else { o.Error = "无法识别的参数：" + a; return o; }
         }
-#if !SHARE_BUILD
         if (o.RealInput && string.IsNullOrEmpty(o.OutDir)) { o.Error = "--realinput 需要同时给出 --out <目录>"; return o; }
-#endif
         return o;
     }
 
@@ -45,11 +39,9 @@ public class Options
                "直接双击即可使用。\r\n\r\n" +
                "可选参数：\r\n" +
                "  --data <目录>      指定数据目录（默认程序旁的 data）\r\n" +
-#if !SHARE_BUILD
                "  --out <目录>       验证输出目录\r\n" +
                "  --img <图片文件>    验证流程里用来上传的本地图片\r\n" +
                "  --realinput        运行真实鼠标键盘验证流程并截图\r\n" +
-#endif
                "  --devtools         允许开发者工具\r\n";
     }
 }

@@ -20,11 +20,9 @@ public class MainForm : Form
     readonly string exportDir;
     WebView2 wv;
     CoreWebView2Environment env;
-#if !SHARE_BUILD
     bool pageReady;
-    bool harnessStarted;
-#endif
     bool flushing;
+    bool harnessStarted;
     bool inDialog;   // 正在和文件对话框交互，期间不抢前台
     bool restorePickBusy;
     readonly List<string> log = new List<string>();
@@ -85,7 +83,19 @@ public class MainForm : Form
         if (wv == null || wv.CoreWebView2 == null) return;
         e.Cancel = true;
         flushing = true;
-        try { await wv.CoreWebView2.ExecuteScriptAsync("window.__app&&window.__app.flush&&window.__app.flush()"); } catch { }
+        bool saved = true;
+        try
+        {
+            string r = await wv.CoreWebView2.ExecuteScriptAsync("window.__app&&window.__app.flush?window.__app.flush():true");
+            if (r != null && r.Trim('"').Trim() == "false") saved = false;
+        }
+        catch { }
+        if (!saved)
+        {
+            flushing = false;
+            MessageBox.Show("还有修改没有保存成功。\r\n请点右上角「未保存 · 重试」，保存成功后再关闭。", "工作手记", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
         await Task.Delay(300);
         Close();
     }
@@ -133,10 +143,8 @@ public class MainForm : Form
         switch (cmd)
         {
             case "ready":
-#if !SHARE_BUILD
                 pageReady = true;
                 if (opts.RealInput && !harnessStarted) { harnessStarted = true; var t = RunScenario(); }
-#endif
                 return "ok";
             case "load":
                 return storage.Read() ?? "";
@@ -619,7 +627,6 @@ public class MainForm : Form
         }
     }
 
-#if !SHARE_BUILD
     async Task RunScenario()
     {
         string outDir = opts.OutDir;
@@ -687,6 +694,7 @@ public class MainForm : Form
             TypeText("上午处理测试事项，下午整理测试资料。");
             await Task.Delay(900);
             await AssertAsync("window.__app.note(window.__app.date()).length>10", "小结自动保存");
+            await AssertAsync("window.__app.saveState()==='saved'", "顶栏显示已存本机");
 
             // 4) 记录一条问题
             await ClickAsync("#issue-add");
@@ -702,12 +710,32 @@ public class MainForm : Form
             await AssertAsync("window.__app.issues(window.__app.date())===" + (CountOf(baseIssues) + 1), "新增一条问题记录");
             await ShotAsync("04-今天-小结与问题");
 
+            // 4b) 稽核问题：切到全部待跟进，处理一条再返回
+            string followBefore = await Eval("String(window.__app.followCount())");
+            await AssertAsync("window.__app.followCount()>0", "新问题进入待跟进");
+            await ClickAsync("#issue-head");
+            await Task.Delay(450);
+            await AssertAsync("window.__app.sideMode()==='follow'", "点稽核问题切到全部待跟进");
+            await ShotAsync("04b-全部待跟进");
+            await ClickAsync(".follow-row [data-follow-act=\"resolved\"]");
+            await Task.Delay(600);
+            await AssertAsync("window.__app.followCount()===" + (CountOf(followBefore) - 1), "已解决后不再计入待跟进");
+            await ClickAsync("#follow-back");
+            await Task.Delay(450);
+            await AssertAsync("window.__app.sideMode()==='default'", "返回当天右栏");
+
             // 5) 月度回顾：本月
             await ClickAsync(".nav-item[data-view=\"month\"]");
             await Task.Delay(500);
             await AssertAsync("window.__app.view()==='month'", "切换到月度回顾");
             await AssertAsync("window.__app.month()===window.__app.thisMonth()", "默认显示本月");
+            await AssertAsync("window.__app.monthMode()==='done'", "月度默认按本月完成");
+            await AssertAsync("document.querySelectorAll('#cal .cal-line').length===0", "紧凑月历不塞标题");
+            await AssertAsync("document.querySelectorAll('#cal .cal-cell.is-compact').length>0 && document.getElementById('month-list')!==null", "右侧按天列出整月事项");
             await ShotAsync("05-月度回顾-本月");
+            await ClickAsync("[data-month-mode=\"record\"]");
+            await Task.Delay(450);
+            await AssertAsync("window.__app.monthMode()==='record'", "切到按记录日看");
 
             // 6) 上个月（具体月份由数据决定，不写死）
             string m0 = await TextAsync("window.__app.month()");
@@ -740,27 +768,64 @@ public class MainForm : Form
             await Task.Delay(500);
             await AssertAsync("window.__app.view()==='today' && window.__app.date()===" + JsStr(targetDay), "进入这一天");
             await ShotAsync("09-跨月查看-当天");
+            await AssertAsync("window.__app.backfill().indexOf('补记')>=0", "历史日显示补记标识");
+            await AssertAsync("window.__app.topbarTitle()!=='今天'", "历史日顶栏不再写今天");
+            string doneBefore = await Eval("String(window.__app.done(window.__app.date()))");
+            await ClickAsync("#quick-add");
+            TypeText("补记完成的一条");
+            Press(0x0D, true, false, false);
+            await Task.Delay(500);
+            await AssertAsync("window.__app.done(window.__app.date())===" + (CountOf(doneBefore) + 1), "Ctrl+回车直接记为已完成");
+            await AssertAsync("(function(){var p=window.__app.lastTask(window.__app.date()).split('|');return p[1]==='1'&&p[2]==='';})()", "补记不编造完成时刻");
+            await ClickAsync("#quick-add");
+            TypeText("草稿未提交");
+            await Task.Delay(200);
+            await ClickAsync("#day-prev");
+            await Task.Delay(450);
+            await AssertAsync("window.__app.draftQuick(window.__app.date())===''", "切到另一天不串草稿");
+            await ClickAsync("#day-next");
+            await Task.Delay(450);
+            await AssertAsync("window.__app.draftQuick(window.__app.date())==='草稿未提交'", "回到当天草稿还在");
+            Press(0x1B, false, false, false);
+            await Task.Delay(250);
 
             // 10) 完成时间线
             await ClickAsync(".nav-item[data-view=\"timeline\"]");
             await Task.Delay(500);
             await AssertAsync("window.__app.view()==='timeline'", "切换到完成时间线");
             await AssertAsync("window.__app.timelineItems()>0", "时间线有已完成事项");
+            await AssertAsync("window.__app.tlSameMinute()>0 && window.__app.tlTimePrinted()<window.__app.timelineItems()", "同一分钟只印一次时间");
             await ShotAsync("10-完成时间线-全部");
 
-            // 11) 时间线只看某个月（月份由数据决定）
-            string tlMonth = await Eval("window.__app.firstTimelineMonth()");
-            if (tlMonth.Length == 0) throw new Exception("时间线没有可筛选的月份");
-            await ClickAsync("[data-tl-month=\"" + tlMonth + "\"]");
+            // 11) 时间线只留「全部、本月、上月、选月份」
+            string tlThis = await TextAsync("window.__app.thisMonth()");
+            await AssertAsync("document.querySelectorAll('#tl-chips [data-tl-month]').length===3 && document.getElementById('tl-pick')!==null", "时间线顶部只有四个入口");
+            await ClickAsync("[data-tl-month=\"" + tlThis + "\"]");
             await Task.Delay(450);
-            await AssertAsync("window.__app.timelineMonth()===" + JsStr(tlMonth), "时间线按月份筛选");
+            await AssertAsync("window.__app.timelineMonth()===" + JsStr(tlThis), "时间线按本月筛选");
             await ShotAsync("11-完成时间线-按月筛选");
+            await ClickAsync("[data-tl-month=\"all\"]");
+            await Task.Delay(350);
+            await AssertAsync("window.__app.timelineMonth()==='all'", "时间线回到全部");
 
             // 12) 待办视图
             await ClickAsync(".nav-item[data-view=\"open\"]");
             await Task.Delay(450);
             await AssertAsync("window.__app.view()==='open'", "切换到待办");
+            await AssertAsync("document.querySelectorAll('[data-open-group]').length===3", "待办分成今天、此前未完、以后三组");
             await ShotAsync("12-待办-全部未完成");
+            string pastBefore = await Eval("String(window.__app.openGroupCount('past'))");
+            string todayBefore = await Eval("String(window.__app.openGroupCount('today'))");
+            if (CountOf(pastBefore) > 0)
+            {
+                await AssertAsync("window.__app.moveButtons()>0", "旧任务旁有移到今天和排到明天");
+                await ClickAsync(".task-move [data-move=\"today\"]");
+                await Task.Delay(650);
+                await AssertAsync("window.__app.openGroupCount('past')===" + (CountOf(pastBefore) - 1) + " && window.__app.openGroupCount('today')===" + (CountOf(todayBefore) + 1), "移到今天且只有一条有效待办");
+                await ClickAsync("#toast-undo");
+                await Task.Delay(650);
+                await AssertAsync("window.__app.openGroupCount('past')===" + pastBefore + " && window.__app.openGroupCount('today')===" + todayBefore, "撤销后回到原日期");
+            }
 
             // 13) 深色主题
             await ClickAsync("#theme-toggle");
@@ -839,14 +904,14 @@ public class MainForm : Form
             await ShotAsync("20-图片-本地上传");
 
             SetClipboardImage();
-            await ClickAsync("#detail .detail-head");
+            await ClickAsync(".detail-head");
             await Task.Delay(350);
             Press(0x56, true, false, false);
             await Task.Delay(2200);
             await AssertAsync("window.__app.imageCount(window.__app.date(),'task',window.__app.selectedId())===2", "粘贴截图");
             await ShotAsync("21-图片-粘贴截图");
 
-            await ClickAsync("#detail .shot img");
+            await ClickAsync(".shot img");
             await Task.Delay(550);
             await AssertAsync("window.__app.lightboxOpen()===true", "点开大图");
             await ShotAsync("22-图片-放大");
@@ -854,7 +919,7 @@ public class MainForm : Form
             await Task.Delay(450);
             await AssertAsync("window.__app.lightboxOpen()===false", "关闭大图");
 
-            await ClickAsync("#detail .shot button");
+            await ClickAsync(".shot button");
             await Task.Delay(800);
             await AssertAsync("window.__app.imageCount(window.__app.date(),'task',window.__app.selectedId())===1", "删除一张图片");
             await ShotAsync("23-图片-删除后");
@@ -879,7 +944,7 @@ public class MainForm : Form
                 if (shown == 0)
                 {
                     await ShotAsync("24-图片-可见");
-                    await ClickAsync("#detail .shot img");
+                    await ClickAsync(".shot img");
                     await Task.Delay(650);
                     await AssertAsync("window.__app.lightboxOpen()===true", "图片可放大");
                     await ShotAsync("25-图片-放大");
@@ -894,7 +959,7 @@ public class MainForm : Form
             }
             if (shown == 0) Log("数据里没有图片，跳过图片核对");
 
-            // 19) 备忘录：新增两条、显示全文、复制、编辑、删除、搜索
+            // 19) 备忘录：新增两条（一条带密码）、显示全文、复制、编辑、删除、搜索
             await ClickAsync(".nav-item[data-view=\"memo\"]");
             await Task.Delay(450);
             await AssertAsync("window.__app.view()==='memo'", "切换到备忘录");
@@ -906,14 +971,14 @@ public class MainForm : Form
             await ClickAsync("#memo-new");
             await Task.Delay(350);
             await ClickAsync("#memo-title");
-            TypeText("测试便签");
+            TypeText("测试账号");
             await Task.Delay(150);
             await ClickAsync("#memo-content");
-            TypeText("测试备忘录第一行\n核对便签正文");
+            TypeText("网址 https://example.com\n账号 test_user\n密码 Test@123456");
             await Task.Delay(250);
             await ClickAsync("#memo-save");
             await Task.Delay(500);
-            await AssertAsync("window.__app.memos()===" + (CountOf(memoBase) + 1), "新增第 1 条备忘录");
+            await AssertAsync("window.__app.memos()===" + (CountOf(memoBase) + 1), "新增第 1 条备忘录（带密码）");
 
             await ClickAsync("#memo-new");
             await Task.Delay(350);
@@ -921,29 +986,29 @@ public class MainForm : Form
             TypeText("测试常用信息");
             await Task.Delay(150);
             await ClickAsync("#memo-content");
-            TypeText("常用信息第一行\n备注：测试用");
+            TypeText("前台电话 0000-0000000\n备注：测试用");
             await Task.Delay(250);
             await ClickAsync("#memo-save");
             await Task.Delay(500);
             await AssertAsync("window.__app.memos()===" + (CountOf(memoBase) + 2), "新增第 2 条备忘录");
 
             string memoPlain = await Eval("window.__app.memoIdAt(0)");
-            string memoCheck = await Eval("window.__app.memoIdAt(1)");
-            Log("memo ids: " + memoPlain + " / " + memoCheck);
+            string memoPwd = await Eval("window.__app.memoIdAt(1)");
+            Log("memo ids: " + memoPlain + " / " + memoPwd);
 
-            await AssertAsync("window.__app.memoMasked(" + JsStr(memoCheck) + ")===true", "测试备忘录默认不显示全文");
+            await AssertAsync("window.__app.memoMasked(" + JsStr(memoPwd) + ")===true", "带密码的备忘录默认不显示全文");
             await ShotAsync("31-备忘录-两条");
 
-            await ClickAsync(".memo-row[data-id=\"" + memoCheck + "\"] [data-memo-act=\"toggle\"]");
+            await ClickAsync(".memo-row[data-id=\"" + memoPwd + "\"] [data-memo-act=\"toggle\"]");
             await Task.Delay(400);
-            await AssertAsync("window.__app.memoShown(" + JsStr(memoCheck) + ")===true", "点显示看全文");
+            await AssertAsync("window.__app.memoShown(" + JsStr(memoPwd) + ")===true", "点显示看全文");
             await ShotAsync("32-备忘录-显示全文");
 
-            await ClickAsync(".memo-row[data-id=\"" + memoCheck + "\"] [data-memo-act=\"copy\"]");
+            await ClickAsync(".memo-row[data-id=\"" + memoPwd + "\"] [data-memo-act=\"copy\"]");
             await Task.Delay(700);
             string clip = "";
             try { clip = Clipboard.GetText(); } catch (Exception ex) { Log("clipboard read failed: " + ex.Message); }
-            string codes = await Eval("String(window.__app.memoContentCodes(" + JsStr(memoCheck) + "))");
+            string codes = await Eval("String(window.__app.memoContentCodes(" + JsStr(memoPwd) + "))");
             string expect = "";
             foreach (string part in codes.Split(','))
             {
@@ -953,12 +1018,12 @@ public class MainForm : Form
             // Windows 剪贴板会把换行规整成 CRLF，比对前先归一为 LF
             string clipNorm = clip.Replace("\r\n", "\n").Replace("\r", "\n");
             Log("clipboard length=" + clip.Length + " normalized=" + clipNorm.Length + " expected=" + expect.Length);
-            if (clipNorm != expect || clipNorm.IndexOf("核对便签正文", StringComparison.Ordinal) < 0)
+            if (clipNorm != expect || clipNorm.IndexOf("Test@123456", StringComparison.Ordinal) < 0)
             {
-                Log("FAIL  复制内容与测试文本不一致");
+                Log("FAIL  复制内容  clip=[" + clipNorm.Replace("\n", "\\n") + "] expect=[" + expect.Replace("\n", "\\n") + "]");
                 throw new Exception("断言失败：复制内容");
             }
-            Log("PASS  复制内容（换行归一后与原文逐字一致）");
+            Log("PASS  复制内容（换行归一后与原文逐字一致，含密码）");
             await ShotAsync("33-备忘录-已复制");
 
             await ClickAsync(".memo-row[data-id=\"" + memoPlain + "\"] [data-memo-act=\"edit\"]");
@@ -982,13 +1047,13 @@ public class MainForm : Form
             await AssertAsync("window.__app.memos()===" + (CountOf(memoBase) + 2), "撤销删除恢复");
 
             await ClickAsync("#search-input");
-            TypeText("核对便签正文");
+            TypeText("Test@123456");
             await Task.Delay(500);
             await AssertAsync("window.__app.searchHits()>0", "搜索命中备忘录内容");
             await ShotAsync("36-备忘录-搜索命中");
             await ClickAsync("#search-panel .hit");
             await Task.Delay(600);
-            await AssertAsync("window.__app.view()==='memo' && window.__app.memoShown(" + JsStr(memoCheck) + ")===true", "点搜索结果跳到备忘录并展开");
+            await AssertAsync("window.__app.view()==='memo' && window.__app.memoShown(" + JsStr(memoPwd) + ")===true", "点搜索结果跳到备忘录并展开");
             await ShotAsync("37-备忘录-搜索跳转");
             Press(0x1B, false, false, false);
             await Task.Delay(300);
@@ -1015,6 +1080,12 @@ public class MainForm : Form
             string monthPath = await Eval("window.__app.exportLast().path");
             Log("month export: " + monthPath + " exists=" + File.Exists(monthPath));
             await ShotAsync("40-月度导出-本月");
+            await ClickAsync("#modal [data-modal-act=\"1\"]");
+            await Task.Delay(400);
+            await ClickAsync("#month-export-done");
+            await Task.Delay(1500);
+            await AssertAsync("window.__app.exportLast() && window.__app.exportLast().kind==='monthDone' && window.__app.exportLast().rows===window.__app.monthDoneCount(" + JsStr(mNow) + ")", "导出本月完成清单与列表同源");
+            await ShotAsync("40b-本月完成清单导出");
             await ClickAsync("#modal [data-modal-act=\"1\"]");
             await Task.Delay(400);
             await AssertAsync("window.__app.modalOpen()===false", "关闭导出提示");
@@ -1215,5 +1286,4 @@ public class MainForm : Form
         try { TopMost = false; } catch { }
         Close();
     }
-#endif
 }

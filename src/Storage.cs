@@ -88,7 +88,8 @@ public class Storage
         return true;
     }
 
-    // 图片文件保存为完整的 data URL；读取时兼容纯 base64。
+    // 图片文件格式与旧版保持一致：整条 data URL（data:image/xxx;base64,....），
+    // 这样旧版程序也能直接读取新版保存的图片；纯 base64 仍然兼容读取。
     public void SaveImage(string id, string dataUrlOrBase64)
     {
         if (!IsSafeId(id)) throw new InvalidDataException("图片标识不合法。");
