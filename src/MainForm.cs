@@ -39,6 +39,7 @@ public class MainForm : Form
         appDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "app");
         exportDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "导出");
         Text = "工作手记";
+        Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         StartPosition = FormStartPosition.CenterScreen;
         Size = new Size(1240, 820);
         MinimumSize = new Size(960, 640);

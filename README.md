@@ -11,14 +11,15 @@
 | `src\Export.cs` | 生成 Excel、打包备份和应用恢复 |
 | `src\Program.cs` | 入口与命令行参数 |
 | `src\MainForm.cs` | 宿主窗口、JS 桥接、真实输入自检流程 |
-| `app\index.html` `app\app.css` `app\app.js` | 全部界面与交互 |
+| `app\index.html` `app\app.css` `app\app.js` `app\brand-mark.png` | 全部界面与交互，含左上角品牌标记 |
+| `assets\WorkLog.ico` | 程序图标（16/32/48/64/128/256 六帧），编译时嵌入 EXE |
 | `build.cmd` | 编译脚本 |
 | `依赖清单.md` | 需要的 DLL 与版本 |
 
 ## 编译
 
 1. 按 `依赖清单.md` 把三个 WebView2 DLL 放到与 `build.cmd` 同级目录（这三个二进制不随源码上传）。
-2. 在该目录运行 `build.cmd`。成功会输出 `BUILD OK`，并生成 `工作手记.exe`。
+2. 在该目录运行 `build.cmd`。成功会输出 `BUILD OK`，并生成 `工作手记.exe`。脚本会读取仓库自带的 `assets\WorkLog.ico` 并嵌入 EXE，缺少该文件会编译失败。
 
 编译器用的是 Windows 自带的 .NET Framework 4.x `csc.exe`，不需要安装任何 SDK 或 IDE。
 
@@ -51,7 +52,7 @@
 
 ## 构建绿色分享版
 
-运行 `build.cmd --share`，跳过内置的真实输入自检流程。另建空目录，只复制 `工作手记.exe`、依赖清单中的三个 WebView2 DLL、`app/` 和使用说明。不要打包 `data/`、`导出/`、截图或日志。分享版仍依赖系统已安装的 WebView2 Runtime。
+运行 `build.cmd --share`，跳过内置的真实输入自检流程。另建空目录，只复制 `工作手记.exe`、依赖清单中的三个 WebView2 DLL、整个 `app/`（含 `brand-mark.png`）和使用说明。不要打包 `data/`、`导出/`、截图或日志。分享版仍依赖系统已安装的 WebView2 Runtime。
 
 ## 自检（默认构建）
 
